@@ -1,7 +1,7 @@
 package fi.alavesa.packcombiner;
 
 import com.sun.net.httpserver.HttpServer;
-import fi.alavesa.packcombiner.api.PackCombinerApi;
+import fi.alavesa.packcombiner.api.PackCombinerService;
 import fi.alavesa.packcombiner.command.PackCombinerCommand;
 import fi.alavesa.packcombiner.delivery.PushFilter;
 import fi.alavesa.packcombiner.delivery.SamePortHttp;
@@ -48,7 +48,7 @@ import java.util.zip.ZipFile;
  * plugins' own pack pushes are dropped on the way ({@link PushFilter}), and the "pack loaded" events they wait for
  * are replayed when the combined pack has loaded, so they keep working unchanged.
  */
-public final class PackCombinerPlugin extends JavaPlugin implements Listener, PackCombinerApi {
+public final class PackCombinerPlugin extends JavaPlugin implements Listener, PackCombinerService {
     public static final UUID PACK_ID = UUID.nameUUIDFromBytes("fi.alavesa.packcombiner:pack".getBytes(StandardCharsets.UTF_8));
 
     /** A finished build. */
@@ -64,7 +64,7 @@ public final class PackCombinerPlugin extends JavaPlugin implements Listener, Pa
     private BukkitTask poll;
     private SamePortHttp samePort;
     private HttpServer http;
-    private final Map<String, Map<String, File>> registered = new ConcurrentHashMap<>();   // owner plugin -> id -> file
+    private final Map<String, Spec> registered = new ConcurrentHashMap<>();   // id -> source registered through the service
     private final Map<UUID, PlayerResourcePackStatusEvent.Status> status = new ConcurrentHashMap<>();
     private final Map<UUID, Set<UUID>> suppressed = new ConcurrentHashMap<>();             // player -> pack ids of dropped pushes
     private volatile List<String> lastWarnings = List.of(), lastReport = List.of();
@@ -75,7 +75,7 @@ public final class PackCombinerPlugin extends JavaPlugin implements Listener, Pa
         String problem = PushFilter.check();
         if (problem != null) getLogger().warning("Other plugins' packs cannot be held back: " + problem + ". Players will get them next to the combined pack.");
         getServer().getPluginManager().registerEvents(this, this);
-        getServer().getServicesManager().register(PackCombinerApi.class, this, this, org.bukkit.plugin.ServicePriority.Normal);
+        getServer().getServicesManager().register(PackCombinerService.class, this, this, org.bukkit.plugin.ServicePriority.Normal);
         new PackCombinerCommand(this).register();
         // plugins write their packs while they enable: wait until the server is up, then watch for changes
         getServer().getScheduler().runTaskLater(this, this::startDelivery, 1L);
@@ -110,11 +110,17 @@ public final class PackCombinerPlugin extends JavaPlugin implements Listener, Pa
 
     // ------------------------------------------------------------------ pipeline: which packs
 
-    @Override public void registerSource(Plugin owner, String id, File zipOrFolder) {
-        registered.computeIfAbsent(owner.getName(), k -> new ConcurrentHashMap<>()).put(id, zipOrFolder);
+    @Override public void registerSource(String pluginId, java.nio.file.Path zipOrDir, int priority) {
+        String id = pluginId.toLowerCase(Locale.ROOT);
+        registered.put(id, new Spec(id, zipOrDir.toFile(), priority));
     }
-    @Override public void unregisterSources(Plugin owner) { registered.remove(owner.getName()); }
-    @Override public void requestRebuild() { getServer().getScheduler().runTaskAsynchronously(this, () -> rebuild(false)); }
+    @Override public void unregisterSource(String pluginId) { registered.remove(pluginId.toLowerCase(Locale.ROOT)); }
+    @Override public void notifySourceUpdated(String pluginId, boolean pushToOnlinePlayers) { getServer().getScheduler().runTaskAsynchronously(this, () -> rebuild(false)); }
+    @Override public ActivePackInfo getActivePackInfo() {
+        Built b = built;
+        return b == null ? null : new ActivePackInfo("http://localhost:" + getServer().getPort() + "/packcombiner/" + b.sha1() + ".zip", b.sha1(), PACK_ID, b.file().length(), b.at());
+    }
+    @Override public boolean isCombinerHandlingDelivery() { return built != null && built.sources() > 0 && suppress(); }
 
     /** Everything that will be merged, in priority order. */
     List<Spec> specs() {
@@ -142,8 +148,7 @@ public final class PackCombinerPlugin extends JavaPlugin implements Listener, Pa
             int prio = m.get("priority") instanceof Number n ? n.intValue() : 500;
             byId.put(id.toLowerCase(Locale.ROOT), new Spec(id.toLowerCase(Locale.ROOT), f, prio));
         }
-        for (Map.Entry<String, Map<String, File>> e : registered.entrySet())
-            for (Map.Entry<String, File> r : e.getValue().entrySet()) byId.put(r.getKey().toLowerCase(Locale.ROOT), new Spec(r.getKey().toLowerCase(Locale.ROOT), r.getValue(), 400));
+        byId.putAll(registered);
         List<Spec> out = new ArrayList<>();
         for (Spec s : byId.values()) {
             int i = order.indexOf(s.id());
