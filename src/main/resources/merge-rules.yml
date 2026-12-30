@@ -1,0 +1,37 @@
+# How clashes between packs are resolved. Higher source priority = wins (see sources.yml).
+
+# Core shaders (assets/*/shaders/**.vsh|.fsh). Minecraft runs ONE copy of a core shader, and several plugins (CCTV, Intercom,
+# Radio, SCP079, SCP049 ...) patch the same text shader with marked hook blocks:  // ===== NAME BEGIN =====  ...  // ===== NAME END =====
+#   BLOCK_MERGE (default) - lift every plugin's marked blocks out and apply them all to the most complete copy. Plain text
+#                           concatenation is never used; a plugin's blocks go in all together or not at all.
+#   PRIORITY              - never merge: the highest-priority copy wins whole (the others' HUDs stop working).
+# Shaders without marked blocks that differ are a [SHADER CONFLICT]: the higher priority wins.
+shader-policy: BLOCK_MERGE
+# Pin one file to one source whatever the priority, e.g. Firearms owns its viewmodel shader:
+shader-pins: {}
+#  assets/minecraft/shaders/core/item.vsh: firearms
+
+# sounds.json events that two packs both define:
+#   APPEND_SOUNDS_ARRAY    - the sound lists are joined (replace:true stays when either has it)
+#   HIGHEST_PRIORITY_WINS  - the higher-priority pack's event is kept whole
+# Either way the collision is listed in the report.
+sounds-policy: APPEND_SOUNDS_ARRAY
+
+# A JSON file with a syntax error:
+#   QUARANTINE_FILE - leave just that file out (listed in the report)
+#   SKIP_SOURCE     - leave the whole pack out
+on-invalid-json: QUARANTINE_FILE
+
+# Files never copied into the combined pack ("**" any folders, "*" within a folder).
+exclude-globs:
+  - "**/*.psd"
+  - "**/*.kra"
+  - "**/*.bbmodel"
+  - "**/thumbs.db"
+  - "**/.ds_store"
+
+# Safety ceiling for the finished zip (Minecraft refuses packs over 250 MB). Over it, the build fails and the last good pack stays.
+max-size-mb: 245
+
+# File types stored without compression (already compressed); everything else is deflated.
+stored-extensions: [png, ogg]

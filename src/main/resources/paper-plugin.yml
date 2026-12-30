@@ -2,11 +2,17 @@ name: PackCombiner
 version: '${version}'
 main: fi.alavesa.packcombiner.PackCombinerPlugin
 api-version: '26.3'
-description: Merges the resource packs of every plugin into ONE pack and delivers it to every player through the Minecraft port.
+description: Merges the resource packs of every plugin into ONE pack and delivers it to every player through one port.
 author: Piia Alavesa
 dependencies:
   server: {}
 permissions:
   packcombiner.admin:
-    description: Every /packcombiner command.
+    description: Every /packcombiner command except apply.
     default: op
+  packcombiner.apply:
+    description: /packcombiner apply - re-request the server pack.
+    default: true
+  packcombiner.bypass:
+    description: Never disconnected for not loading the pack when delivery.yml required is true.
+    default: false

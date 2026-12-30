@@ -6,6 +6,9 @@ import java.util.UUID;
 /**
  * The cross-plugin pipeline. Registered with Bukkit's ServicesManager by PackCombiner; plugins normally reach it through
  * the copy-in reflection helper {@code hook/PackCombinerHook.java} so they need no compile-time dependency.
+ * <p>
+ * The combined pack is always sent under the pack id {@code UUID.nameUUIDFromBytes("fi.alavesa.packcombiner:pack")} (= the
+ * helper's {@code COMBINED_ID}); that id is part of the API and will not change.
  */
 public interface PackCombinerService {
     /** The pack being served right now. {@code url} is a template-free example URL (host as the server sees itself). */

@@ -55,18 +55,24 @@ final class JsonMerge {
         return out;
     }
 
-    /** sounds.json: per event the sound lists are joined; "replace" stays true when either pack wants it. */
-    static JsonObject sounds(JsonObject a, JsonObject b) {
+    /**
+     * sounds.json: events only one pack defines are kept. An event BOTH define is a collision (reported through
+     * {@code collision}): APPEND_SOUNDS_ARRAY joins the sound lists ("replace" stays true when either wants it),
+     * HIGHEST_PRIORITY_WINS keeps the higher-priority pack's event whole.
+     */
+    static JsonObject sounds(JsonObject a, JsonObject b, MergeRules.SoundsPolicy policy, Consumer<String> collision) {
         JsonObject out = a.deepCopy();
         for (var e : b.entrySet()) {
             if (!out.has(e.getKey())) { out.add(e.getKey(), e.getValue().deepCopy()); continue; }
             if (!out.get(e.getKey()).isJsonObject() || !e.getValue().isJsonObject()) continue;
             JsonObject ea = out.getAsJsonObject(e.getKey()), eb = e.getValue().getAsJsonObject();
+            if (ea.equals(eb)) continue;
+            collision.accept(e.getKey());
+            if (policy == MergeRules.SoundsPolicy.HIGHEST_PRIORITY_WINS) continue;
             JsonArray list = ea.has("sounds") && ea.get("sounds").isJsonArray() ? ea.getAsJsonArray("sounds") : new JsonArray();
             if (eb.has("sounds") && eb.get("sounds").isJsonArray()) for (JsonElement s : eb.getAsJsonArray("sounds")) if (!contains(list, s)) list.add(s.deepCopy());
             ea.add("sounds", list);
-            boolean replace = bool(ea, "replace") || bool(eb, "replace");
-            if (replace) ea.addProperty("replace", true);
+            if (bool(ea, "replace") || bool(eb, "replace")) ea.addProperty("replace", true);
             for (var f : eb.entrySet()) if (!ea.has(f.getKey())) ea.add(f.getKey(), f.getValue().deepCopy());
         }
         return out;

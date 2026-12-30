@@ -1,394 +1,338 @@
 package fi.alavesa.packcombiner;
 
-import com.sun.net.httpserver.HttpServer;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import fi.alavesa.packcombiner.api.PackCombinerService;
+import fi.alavesa.packcombiner.build.BuildStore;
 import fi.alavesa.packcombiner.command.PackCombinerCommand;
+import fi.alavesa.packcombiner.config.PcConfig;
+import fi.alavesa.packcombiner.delivery.PlayerPackDeliveryService;
 import fi.alavesa.packcombiner.delivery.PushFilter;
 import fi.alavesa.packcombiner.delivery.SamePortHttp;
+import fi.alavesa.packcombiner.http.PackHttpServer;
+import fi.alavesa.packcombiner.merge.MergeRules;
 import fi.alavesa.packcombiner.merge.PackMerger;
 import fi.alavesa.packcombiner.merge.PackSource;
-import net.kyori.adventure.resource.ResourcePackInfo;
-import net.kyori.adventure.resource.ResourcePackRequest;
-import net.kyori.adventure.text.minimessage.MiniMessage;
+import fi.alavesa.packcombiner.source.SourceRegistry;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
-import org.bukkit.event.EventHandler;
-import org.bukkit.event.EventPriority;
-import org.bukkit.event.Listener;
-import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerResourcePackStatusEvent;
-import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.io.File;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.zip.ZipFile;
 
 /**
- * PackCombiner: finds the resource packs of the other plugins, merges them into ONE pack (JSON files merged by type,
- * core shaders merged block by block, see {@link PackMerger}) and delivers that single pack to every player. The other
- * plugins' own pack pushes are dropped on the way ({@link PushFilter}), and the "pack loaded" events they wait for
- * are replayed when the combined pack has loaded, so they keep working unchanged.
+ * PackCombiner: finds the resource packs of the other plugins (service, sources.yml, manual-packs/, auto-discovery),
+ * merges them into ONE pack (JSON merged by type, core shaders merged block by block, see {@link PackMerger}), checks it,
+ * keeps a last-known-good copy and delivers that single pack to every player. The other plugins' own pack pushes are
+ * dropped on the way ({@link PushFilter}) and the "pack loaded" events they wait for are replayed.
  */
-public final class PackCombinerPlugin extends JavaPlugin implements Listener, PackCombinerService {
+public final class PackCombinerPlugin extends JavaPlugin implements PackCombinerService {
+    /** The id the combined pack is sent under. Stable on purpose: child plugins' hook bridges key on it. */
     public static final UUID PACK_ID = UUID.nameUUIDFromBytes("fi.alavesa.packcombiner:pack".getBytes(StandardCharsets.UTF_8));
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 
-    /** A finished build. */
-    public record Built(String sha1, File file, int sources, int files, int merged, int conflicts, List<String> sourceNames, long at) { }
+    /** The pack being served. */
+    public record Built(String sha1, java.io.File file, int sources, int files, int merged, int conflicts, List<String> sourceNames, long at) { }
 
-    /** A pack to merge: where it is and who it belongs to. */
-    record Spec(String id, File file, int priority) { }
+    /** What the last build attempt did (kept for status / conflicts / doctor). */
+    public record BuildInfo(boolean ok, long at, long millis, String error, int warnings, int conflicts, int merged,
+                            List<PackMerger.Entry> entries, List<String> warningLines) { }
 
-    private volatile Built built;
-    private final AtomicBoolean building = new AtomicBoolean();
-    private volatile String signature = "", pendingSignature = "";
-    private volatile boolean loaded;
-    private BukkitTask poll;
+    private PcConfig cfg;
+    private SourceRegistry sources;
+    private BuildStore store;
+    private PlayerPackDeliveryService delivery;
     private SamePortHttp samePort;
-    private HttpServer http;
-    private final Map<String, Spec> registered = new ConcurrentHashMap<>();   // id -> source registered through the service
-    private final Map<UUID, PlayerResourcePackStatusEvent.Status> status = new ConcurrentHashMap<>();
-    private final Map<UUID, Set<UUID>> suppressed = new ConcurrentHashMap<>();             // player -> pack ids of dropped pushes
-    private volatile List<String> lastWarnings = List.of(), lastReport = List.of();
-    private volatile String delivery = "";
+    private PackHttpServer dedicated;
+    private volatile Built built;
+    private volatile BuildInfo lastBuild;
+    private volatile String httpProblem = "";
+    private final AtomicBoolean building = new AtomicBoolean(), again = new AtomicBoolean();
+    private volatile boolean pendingPush;
+    private BukkitTask debounceTask, pollTask;
+    private volatile String settledSignature = "", candidateSignature = "";
+    private volatile boolean firstBuildDone;
 
     @Override public void onEnable() {
-        saveDefaultConfig();
-        String problem = PushFilter.check();
-        if (problem != null) getLogger().warning("Other plugins' packs cannot be held back: " + problem + ". Players will get them next to the combined pack.");
-        getServer().getPluginManager().registerEvents(this, this);
-        getServer().getServicesManager().register(PackCombinerService.class, this, this, org.bukkit.plugin.ServicePriority.Normal);
+        cfg = new PcConfig(this);
+        for (String problem : cfg.load()) getLogger().warning(problem);
+        sources = new SourceRegistry(this, cfg);
+        try { store = new BuildStore(cfg.dir("build").toPath()); } catch (IOException e) { getLogger().severe("cannot use build/: " + e); getServer().getPluginManager().disablePlugin(this); return; }
+        String why = PushFilter.check();
+        if (why != null) getLogger().warning("Other plugins' packs cannot be held back: " + why + ". Players will get them next to the combined pack.");
+
+        // serve what the last run served straight away: a restart never leaves players without the pack while a rebuild runs
+        BuildStore.Active previous = store.loadPrevious();
+        if (previous != null) { adopt(previous); getLogger().info("Serving the last good pack (" + previous.sha1().substring(0, 8) + ") until the first build finishes."); }
+
+        delivery = new PlayerPackDeliveryService(this);
+        getServer().getPluginManager().registerEvents(delivery, this);
+        getServer().getServicesManager().register(PackCombinerService.class, this, this, ServicePriority.Normal);
         new PackCombinerCommand(this).register();
-        // plugins write their packs while they enable: wait until the server is up, then watch for changes
-        getServer().getScheduler().runTaskLater(this, this::startDelivery, 1L);
-        poll = getServer().getScheduler().runTaskTimerAsynchronously(this, this::check, 100L, Math.max(20L, getConfig().getLong("check-seconds", 5) * 20L));
-        getLogger().info("PackCombiner " + getPluginMeta().getVersion() + " enabled. The first combined pack is built once the server has started.");
+        // one tick later: the Minecraft port is bound and other plugins have enabled
+        getServer().getScheduler().runTask(this, () -> { startHttp(); getServer().getScheduler().runTaskLaterAsynchronously(this, () -> build(false), cfg.firstBuildDelayTicks()); });
+        pollTask = getServer().getScheduler().runTaskTimerAsynchronously(this, this::poll, 100L, cfg.checkSeconds() * 20L);
+        getLogger().info("PackCombiner " + getPluginMeta().getVersion() + " enabled; the first combined pack is built " + cfg.firstBuildDelayTicks() / 20 + " s after startup.");
     }
 
     @Override public void onDisable() {
-        if (poll != null) poll.cancel();
-        if (samePort != null) { samePort.uninstall(); samePort = null; }
-        if (http != null) { http.stop(0); http = null; }
-        for (Player p : getServer().getOnlinePlayers()) PushFilter.uninstall(p);
+        if (pollTask != null) pollTask.cancel();
+        if (debounceTask != null) debounceTask.cancel();
+        stopHttp();
+        if (delivery != null) { delivery.releaseAll(); delivery.clear(); }
         getServer().getServicesManager().unregisterAll(this);
     }
 
-    // ------------------------------------------------------------------ configuration
+    // ------------------------------------------------------------------ accessors
 
-    public File plugins() { return getDataFolder().getParentFile(); }
-    public File packFile() { return new File(getDataFolder(), "packcombiner-pack.zip"); }
-    public File reportFile() { return new File(getDataFolder(), "merge-report.txt"); }
+    public PcConfig config() { return cfg; }
+    public SourceRegistry sources() { return sources; }
+    public BuildStore store() { return store; }
+    public PlayerPackDeliveryService delivery() { return delivery; }
+    public PackHttpServer dedicated() { return dedicated; }
     public Built built() { return built; }
-    public String delivery() { return delivery; }
-    public List<String> warnings() { return lastWarnings; }
-    public List<String> report() { return lastReport; }
-    private boolean suppress() { return getConfig().getBoolean("suppress-other-packs", true); }
+    public BuildInfo lastBuild() { return lastBuild; }
+    public String httpProblem() { return httpProblem; }
+    public boolean building() { return building.get(); }
+    public boolean sameportInstalled() { return samePort != null; }
 
-    public void reload() {
-        reloadConfig();
-        startDelivery();
-        rebuild(true);
+    private void adopt(BuildStore.Active a) {
+        built = new Built(a.sha1(), a.file().toFile(), a.sources(), a.files(), 0, 0, a.sourceNames(), a.builtAtMillis());
+        if (dedicated != null) dedicated.activate(new PackHttpServer.ActivePack(a.sha1(), a.file(), a.sizeBytes(), a.builtAtMillis()));
     }
 
-    // ------------------------------------------------------------------ pipeline: which packs
+    // ------------------------------------------------------------------ PackCombinerService
 
-    @Override public void registerSource(String pluginId, java.nio.file.Path zipOrDir, int priority) {
-        String id = pluginId.toLowerCase(Locale.ROOT);
-        registered.put(id, new Spec(id, zipOrDir.toFile(), priority));
-    }
-    @Override public void unregisterSource(String pluginId) { registered.remove(pluginId.toLowerCase(Locale.ROOT)); }
-    @Override public void notifySourceUpdated(String pluginId, boolean pushToOnlinePlayers) { getServer().getScheduler().runTaskAsynchronously(this, () -> rebuild(false)); }
+    @Override public void registerSource(String pluginId, Path zipOrDir, int priority) { sources.register(pluginId, zipOrDir.toFile(), priority); }
+    @Override public void unregisterSource(String pluginId) { sources.unregister(pluginId); requestBuild(false); }
+
+    /** Debounced: ten plugins announcing their packs during startup cause one build. */
+    @Override public void notifySourceUpdated(String pluginId, boolean pushToOnlinePlayers) { requestBuild(pushToOnlinePlayers); }
+
     @Override public ActivePackInfo getActivePackInfo() {
         Built b = built;
-        return b == null ? null : new ActivePackInfo("http://localhost:" + getServer().getPort() + "/packcombiner/" + b.sha1() + ".zip", b.sha1(), PACK_ID, b.file().length(), b.at());
-    }
-    @Override public boolean isCombinerHandlingDelivery() { return built != null && built.sources() > 0 && suppress(); }
-
-    /** Everything that will be merged, in priority order. */
-    List<Spec> specs() {
-        List<String> order = getConfig().getStringList("priority").stream().map(s -> s.toLowerCase(Locale.ROOT)).toList();
-        Map<String, Spec> byId = new TreeMap<>();
-        List<String> exclude = getConfig().getStringList("exclude");
-        if (getConfig().getBoolean("auto-discover", true)) {
-            for (Plugin p : getServer().getPluginManager().getPlugins()) {
-                if (p == this || !p.getDataFolder().isDirectory()) continue;
-                for (File zip : zipsIn(p.getDataFolder(), 2)) {
-                    String rel = plugins().toPath().relativize(zip.toPath()).toString().replace(File.separatorChar, '/');
-                    if (exclude.stream().anyMatch(rel::contains) || derived(zip.getName()) || !looksLikePack(zip)) continue;
-                    String id = p.getName().toLowerCase(Locale.ROOT);
-                    if (byId.containsKey(id)) id = id + "/" + zip.getName().replaceFirst("(?i)\\.zip$", "").toLowerCase(Locale.ROOT);
-                    byId.put(id, new Spec(id, zip, 1000));
-                }
-            }
-        }
-        for (Map<?, ?> m : getConfig().getMapList("sources")) {
-            Object path = m.get("path");
-            if (path == null) continue;
-            File f = new File(String.valueOf(path));
-            if (!f.isAbsolute()) f = new File(plugins(), String.valueOf(path));
-            String id = m.get("id") == null ? f.getName() : String.valueOf(m.get("id"));
-            int prio = m.get("priority") instanceof Number n ? n.intValue() : 500;
-            byId.put(id.toLowerCase(Locale.ROOT), new Spec(id.toLowerCase(Locale.ROOT), f, prio));
-        }
-        byId.putAll(registered);
-        List<Spec> out = new ArrayList<>();
-        for (Spec s : byId.values()) {
-            int i = order.indexOf(s.id());
-            if (i < 0) i = order.indexOf(s.id().contains("/") ? s.id().substring(0, s.id().indexOf('/')) : s.id());
-            out.add(new Spec(s.id(), s.file(), i >= 0 ? i : s.priority()));
-        }
-        out.sort(Comparator.comparingInt(Spec::priority).thenComparing(Spec::id));
-        return out;
+        if (b == null) return null;
+        String url = deliveryReady() ? String.valueOf(urlFor(null, b.sha1())) : "";
+        return new ActivePackInfo(url, b.sha1(), PACK_ID, b.file().length(), b.at());
     }
 
-    /** Files other tools derive from a plugin's real pack, or leftovers - merging them would double content. */
-    private static boolean derived(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        return n.contains("served") || n.contains("backup") || n.contains(".bak") || n.contains("-old") || n.contains("prev") || n.contains("tmp") || n.contains("combined") || n.startsWith("packcombiner");
-    }
+    /** True only while a good combined pack is being delivered: children then skip their own push (and extra port). */
+    @Override public boolean isCombinerHandlingDelivery() { return handlingDelivery(); }
 
-    private static List<File> zipsIn(File dir, int depth) {
-        List<File> out = new ArrayList<>();
-        File[] list = dir.listFiles();
-        if (list == null) return out;
-        java.util.Arrays.sort(list);
-        for (File f : list) {
-            if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) out.add(f);
-            else if (f.isDirectory() && depth > 1) out.addAll(zipsIn(f, depth - 1));
-        }
-        return out;
-    }
+    public boolean handlingDelivery() { Built b = built; return b != null && b.sources() > 0 && deliveryReady(); }
 
-    private static boolean looksLikePack(File zip) {
-        try (ZipFile z = new ZipFile(zip)) {
-            var en = z.entries();
-            while (en.hasMoreElements()) {
-                String n = en.nextElement().getName();
-                if (n.equals("pack.mcmeta") || n.startsWith("assets/") || n.matches("[^/]+/pack\\.mcmeta")) return true;
-            }
-        } catch (IOException ignored) { }
-        return false;
+    public boolean deliveryReady() {
+        return switch (cfg.httpMode()) {
+            case "same-port" -> samePort != null;
+            case "dedicated" -> dedicated != null && dedicated.running();
+            case "url" -> !cfg.externalUrl().isBlank();
+            default -> false;
+        };
     }
 
     // ------------------------------------------------------------------ building
 
-    /** Async, every few seconds: has any source pack changed (and stopped changing)? */
-    private void check() {
-        if (!loaded || building.get()) return;
-        StringBuilder sig = new StringBuilder();
-        for (Spec s : specs()) sig.append(s.id()).append('=').append(PackSource.signature(s.file())).append(';');
-        sig.append(getConfig().getInt("format", 97)).append(getConfig().getStringList("priority"));
-        String now = sig.toString();
-        if (now.equals(signature)) { pendingSignature = ""; return; }
-        if (!now.equals(pendingSignature)) { pendingSignature = now; return; }   // still moving: wait for the next check
-        rebuild(false);
+    /** Schedule a build after the debounce window. {@code push}: also send the result to everyone online. */
+    public void requestBuild(boolean push) {
+        if (!isEnabled()) return;
+        pendingPush |= push;
+        getServer().getScheduler().runTask(this, () -> {
+            if (debounceTask != null) debounceTask.cancel();
+            debounceTask = getServer().getScheduler().runTaskLaterAsynchronously(this, () -> { boolean p = pendingPush; pendingPush = false; build(p); }, cfg.debounceTicks());
+        });
     }
 
-    /** Builds the combined pack (call from any thread; takes seconds). */
-    public void rebuild(boolean force) {
-        if (!building.compareAndSet(false, true)) return;
+    /** Async, every few seconds: has a source changed (and stopped changing)? */
+    private void poll() {
+        if (!firstBuildDone || building.get()) return;
+        delivery.purgeStale();
+        String now = sources.signature();
+        if (now.equals(settledSignature)) { candidateSignature = ""; return; }
+        if (!now.equals(candidateSignature)) { candidateSignature = now; return; }   // still moving: the next check decides
+        build(true);
+    }
+
+    /** Re-read the config files and restart the HTTP side (the /packcombiner reload path); the caller then builds. */
+    public List<String> reloadAll() {
+        List<String> problems = cfg.load();
+        for (String p : problems) getLogger().warning(p);
+        startHttp();
+        return problems;
+    }
+
+    /** One build, off the main thread: read sources, merge, validate, promote atomically, swap, push. Keeps the last good pack on any failure. */
+    public void build(boolean push) {
+        if (!building.compareAndSet(false, true)) { again.set(true); pendingPush |= push; return; }
+        long t0 = System.currentTimeMillis();
+        String signatureAtStart = sources.signature();
         try {
-            List<Spec> specs = specs();
-            StringBuilder sig = new StringBuilder();
-            for (Spec s : specs) sig.append(s.id()).append('=').append(PackSource.signature(s.file())).append(';');
-            sig.append(getConfig().getInt("format", 97)).append(getConfig().getStringList("priority"));
+            MergeRules rules = cfg.mergeRules();
             List<String> warnings = new ArrayList<>();
-            List<PackSource> sources = new ArrayList<>();
-            List<String> names = new ArrayList<>();
-            int format = getConfig().getInt("format", 97);
-            for (Spec s : specs) {
-                try {
-                    sources.add(PackSource.read(s.id(), s.priority(), s.file(), format, warnings::add));
-                    names.add(s.id());
-                } catch (IOException | RuntimeException e) {
+            List<PackSource> read = new ArrayList<>();
+            for (SourceRegistry.Spec s : sources.all()) {
+                if (!s.enabled()) continue;
+                if (!s.exists()) {
+                    if (s.required()) throw new IOException("required source " + s.id() + " is missing: " + s.file());
+                    if (s.file() != null) warnings.add(s.id() + ": " + s.file() + " does not exist, skipped");
+                    continue;
+                }
+                try { read.add(PackSource.read(s.id(), s.priority(), s.file(), rules.formatMajor(), rules.formatMinor(), warnings::add)); }
+                catch (IOException | RuntimeException e) {
+                    if (s.required()) throw new IOException("required source " + s.id() + " could not be read: " + e.getMessage(), e);
                     warnings.add(s.id() + ": not merged - " + e.getMessage());
                 }
             }
-            PackMerger.Result r = new PackMerger(format, "PackCombiner: " + String.join(", ", names)).merge(sources);
+            Path tmp = store.tmpFile();
+            PackMerger.Result r;
+            try { r = new PackMerger(rules).mergeToFile(read, tmp); }
+            catch (RuntimeException | IOException e) { Files.deleteIfExists(tmp); throw e; }
+            // the file must open as a zip and carry a pack.mcmeta before it is allowed to replace anything
+            try (var z = new java.util.zip.ZipFile(tmp.toFile())) { if (z.getEntry("pack.mcmeta") == null) throw new IOException("the built pack has no pack.mcmeta"); }
+            catch (IOException e) { Files.deleteIfExists(tmp); throw e; }
             warnings.addAll(r.warnings());
-            Files.createDirectories(getDataFolder().toPath());
-            File tmp = new File(getDataFolder(), "packcombiner-pack.zip.tmp");
-            Files.write(tmp.toPath(), r.zip());
-            Files.move(tmp.toPath(), packFile().toPath(), StandardCopyOption.REPLACE_EXISTING);
-            writeReport(names, r, warnings);
+            BuildStore.Active a = store.promote(tmp, r.sha1(), r.sourceIds(), r.files(), cfg.keepBuilds());
             Built old = built;
-            Built now = new Built(r.sha1(), packFile(), sources.size(), r.files(), r.merged(), r.conflicts(), names, System.currentTimeMillis());
-            built = now;
-            signature = sig.toString();
-            pendingSignature = "";
-            lastWarnings = warnings;
-            lastReport = r.report();
-            getLogger().info("Combined pack: " + sources.size() + " pack(s) " + names + " -> " + r.files() + " files, " + r.zip().length / 1024 + " KB, "
-                + r.merged() + " merged, " + r.conflicts() + " clash(es) resolved by priority, " + warnings.size() + " warning(s), sha1 " + r.sha1());
-            if (!warnings.isEmpty()) getLogger().info("Warnings are listed in " + reportFile().getName() + " (/packcombiner report).");
-            if (old == null || !old.sha1().equals(now.sha1()) || force) getServer().getScheduler().runTask(this, () -> { for (Player p : getServer().getOnlinePlayers()) { hold(p); send(p); } });
+            built = new Built(a.sha1(), a.file().toFile(), a.sources(), a.files(), r.merged(), r.conflicts(), a.sourceNames(), a.builtAtMillis());
+            if (dedicated != null) dedicated.activate(new PackHttpServer.ActivePack(a.sha1(), a.file(), a.sizeBytes(), a.builtAtMillis()));
+            long ms = System.currentTimeMillis() - t0;
+            lastBuild = new BuildInfo(true, System.currentTimeMillis(), ms, "", warnings.size(), r.conflicts(), r.merged(), r.entries(), warnings);
+            writeReports(r, warnings, ms, a);
+            settledSignature = signatureAtStart;
+            candidateSignature = "";
+            getLogger().info("Combined pack: " + r.sourceIds().size() + " pack(s) " + r.sourceIds() + " -> " + r.files() + " files, " + a.sizeBytes() / 1024 + " KB, "
+                + r.merged() + " merged, " + r.conflicts() + " clash(es) by priority, " + warnings.size() + " warning(s), " + ms + " ms, sha1 " + r.sha1());
+            if (!warnings.isEmpty()) getLogger().info("Warnings: plugins/PackCombiner/reports/latest_merge_report.txt (/packcombiner conflicts).");
+            boolean changed = old == null || !old.sha1().equals(a.sha1());
+            if (changed && push) getServer().getScheduler().runTask(this, () -> { int n = delivery.sendAll(true); if (cfg.debug()) getLogger().info("pushed the new pack to " + n + " player(s)"); });
         } catch (Throwable t) {
-            getLogger().severe("Building the combined pack failed: " + t + " - other plugins' packs are NOT held back until a build succeeds.");
-            t.printStackTrace();
+            long ms = System.currentTimeMillis() - t0;
+            lastBuild = new BuildInfo(false, System.currentTimeMillis(), ms, String.valueOf(t.getMessage()), 0, 0, 0, List.of(), List.of());
+            settledSignature = signatureAtStart;   // do not rebuild-loop on the same broken input
+            getLogger().severe("Building the combined pack failed: " + t.getMessage() + (built != null ? " - still serving the last good pack " + built.sha1().substring(0, 8) + "." : " - no pack to serve yet; other plugins' packs are NOT held back."));
+            if (cfg.debug()) t.printStackTrace();
         } finally {
+            firstBuildDone = true;
             building.set(false);
+            if (again.getAndSet(false)) { boolean p = pendingPush; pendingPush = false; getServer().getScheduler().runTaskAsynchronously(this, () -> build(p)); }
         }
     }
 
-    private void writeReport(List<String> names, PackMerger.Result r, List<String> warnings) throws IOException {
-        List<String> lines = new ArrayList<>();
-        lines.add("PackCombiner " + getPluginMeta().getVersion() + " - combined pack " + r.sha1() + ", " + r.files() + " files");
-        lines.add("Sources (highest priority first): " + String.join(", ", names));
-        lines.add("");
-        lines.add("== Merged and clashing files ==");
-        lines.addAll(r.report());
-        lines.add("");
-        lines.add("== Warnings ==");
-        lines.addAll(warnings);
-        Files.write(reportFile().toPath(), lines, StandardCharsets.UTF_8);
+    private void writeReports(PackMerger.Result r, List<String> warnings, long millis, BuildStore.Active a) {
+        try {
+            java.io.File dir = cfg.dir("reports");
+            List<String> lines = new ArrayList<>();
+            lines.add("PackCombiner " + getPluginMeta().getVersion() + " - combined pack " + r.sha1() + ", " + r.files() + " files, " + a.sizeBytes() + " bytes, built in " + millis + " ms");
+            lines.add("Sources (highest priority first): " + String.join(", ", r.sourceIds()));
+            lines.add("");
+            lines.add("== Merged files, clashes, collisions ==");
+            lines.addAll(r.report());
+            lines.add("");
+            lines.add("== Warnings ==");
+            lines.addAll(warnings);
+            Files.write(new java.io.File(dir, "latest_merge_report.txt").toPath(), lines, StandardCharsets.UTF_8);
+            JsonObject o = new JsonObject();
+            o.addProperty("sha1", r.sha1());
+            o.addProperty("sizeBytes", a.sizeBytes());
+            o.addProperty("files", r.files());
+            o.addProperty("builtAt", a.builtAtMillis());
+            o.addProperty("millis", millis);
+            JsonArray src = new JsonArray();
+            r.sourceIds().forEach(src::add);
+            o.add("sources", src);
+            JsonArray en = new JsonArray();
+            for (PackMerger.Entry e : r.entries()) {
+                JsonObject j = new JsonObject();
+                j.addProperty("type", e.type());
+                j.addProperty("path", e.path());
+                j.addProperty("detail", e.detail());
+                JsonArray s = new JsonArray();
+                e.sources().forEach(s::add);
+                j.add("sources", s);
+                en.add(j);
+            }
+            o.add("entries", en);
+            JsonArray w = new JsonArray();
+            warnings.forEach(w::add);
+            o.add("warnings", w);
+            Files.writeString(new java.io.File(dir, "latest_merge_report.json").toPath(), GSON.toJson(o), StandardCharsets.UTF_8);
+        } catch (IOException e) { getLogger().warning("could not write the build report: " + e.getMessage()); }
     }
 
-    // ------------------------------------------------------------------ delivery
+    // ------------------------------------------------------------------ http
 
-    private void startDelivery() {
-        if (samePort != null) { samePort.uninstall(); samePort = null; }
-        if (http != null) { http.stop(0); http = null; }
-        delivery = getConfig().getString("delivery", "same-port").toLowerCase(Locale.ROOT).trim();
-        switch (delivery) {
+    private synchronized void startHttp() {
+        stopHttp();
+        httpProblem = "";
+        switch (cfg.httpMode()) {
             case "same-port" -> {
-                samePort = new SamePortHttp(getServer(), "packcombiner", path -> built == null ? null : built.file());
+                samePort = new SamePortHttp(getServer(), "packcombiner", path -> {
+                    Built b = built;
+                    // only the active hash is served: a stale link answers 404 (the client then fetches the new URL it was told)
+                    return b != null && path.contains("/" + b.sha1() + ".zip") ? b.file() : null;
+                });
                 String why = samePort.install();
-                if (why != null) { getLogger().warning("same-port delivery unavailable (" + why + ") - set delivery: self or url"); samePort = null; }
-                else getLogger().info("Pack host: same-port - the pack is served on the Minecraft port (" + getServer().getPort() + "). Nothing to open.");
+                if (why != null) { httpProblem = "same-port delivery unavailable: " + why; getLogger().warning(httpProblem + " - set http.yml mode to dedicated or url"); samePort = null; }
+                else getLogger().info("Pack host: same-port - served on the Minecraft port (" + getServer().getPort() + ") under /packcombiner/<sha1>.zip. Nothing to open.");
             }
-            case "self" -> {
-                int port = getConfig().getInt("http-port", 25581);
+            case "dedicated" -> {
+                int threads = Math.max(1, Math.min(64, cfg.http.getInt("threads", 4)));
+                PackHttpServer.Settings s = new PackHttpServer.Settings(cfg.http.getString("bind-host", "0.0.0.0"), cfg.httpPort(), threads, Math.max(5, cfg.http.getInt("socket-timeout-seconds", 30)),
+                    Math.max(1, cfg.http.getInt("max-concurrent-per-ip", 3)), cfg.http.getInt("max-requests-per-minute-per-ip", 60), cfg.http.getBoolean("trust-proxy-headers", false));
+                PackHttpServer srv = new PackHttpServer(s);
                 try {
-                    http = HttpServer.create(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), port), 0);
-                    http.createContext("/packcombiner/", ex -> {
-                        Built b = built;
-                        if (b == null || !ex.getRequestURI().getPath().endsWith(".zip")) { ex.sendResponseHeaders(404, -1); ex.close(); return; }
-                        byte[] data = Files.readAllBytes(b.file().toPath());
-                        ex.getResponseHeaders().add("Content-Type", "application/zip");
-                        ex.sendResponseHeaders(200, data.length);
-                        try (var out = ex.getResponseBody()) { out.write(data); }
-                    });
-                    http.start();
-                    getLogger().info("Pack host: self - serving on port " + port + ", which must be open to players.");
-                } catch (IOException e) { getLogger().warning("Could not open HTTP port " + port + ": " + e.getMessage()); http = null; }
-            }
-            case "url" -> getLogger().info("Pack host: url - players get " + getConfig().getString("url", "") + " (upload plugins/PackCombiner/packcombiner-pack.zip there after each build).");
-            default -> getLogger().warning("Unknown delivery '" + delivery + "' (same-port, self, url)");
-        }
-        if (!loaded) {
-            loaded = true;
-            getServer().getScheduler().runTaskLaterAsynchronously(this, () -> rebuild(false), 60L);
-        }
-    }
-
-    /** Drop the other plugins' pack pushes for this player - only while a good combined pack exists to replace them. */
-    private void hold(Player p) {
-        if (!suppress() || built == null || built.sources() == 0) return;
-        List<String> allow = getConfig().getStringList("allow-through");
-        String why = PushFilter.install(p, PACK_ID,
-            a -> allow.stream().anyMatch(x -> a[0].equalsIgnoreCase(x) || a[1].contains(x)),
-            (id, url) -> {
-                suppressed.computeIfAbsent(p.getUniqueId(), k -> ConcurrentHashMap.newKeySet()).add(id);
-                if (getConfig().getBoolean("mirror-status", true)) {
-                    var st = status.get(p.getUniqueId());
-                    // our pack is already settled: the plugin that pushed late gets its answer now
-                    if (st != null && terminal(st)) getServer().getScheduler().runTask(this, () -> fire(p, id, st));
+                    srv.start();
+                    dedicated = srv;
+                    Built b = built;
+                    if (b != null) srv.activate(new PackHttpServer.ActivePack(b.sha1(), b.file().toPath(), b.file().length(), b.at()));
+                    getLogger().info("Pack host: dedicated - GET /pack/<sha1>.zip and /health on " + s.bindHost() + ":" + cfg.httpPort() + " (this port must be open to players).");
+                } catch (IOException e) {
+                    httpProblem = "could not open HTTP port " + cfg.httpPort() + ": " + e.getMessage();
+                    getLogger().warning(httpProblem + " - nothing is delivered until this is fixed; other plugins' packs are NOT held back.");
                 }
-            });
-        if (why != null) getLogger().warning("Could not hold back other packs for " + p.getName() + ": " + why);
-    }
-
-    @EventHandler(priority = EventPriority.LOWEST) public void onJoinFirst(PlayerJoinEvent e) {
-        status.remove(e.getPlayer().getUniqueId());
-        suppressed.remove(e.getPlayer().getUniqueId());
-        hold(e.getPlayer());
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR) public void onJoin(PlayerJoinEvent e) { send(e.getPlayer()); }
-
-    @EventHandler public void onQuit(PlayerQuitEvent e) { status.remove(e.getPlayer().getUniqueId()); suppressed.remove(e.getPlayer().getUniqueId()); }
-
-    @EventHandler public void onStatus(PlayerResourcePackStatusEvent e) {
-        if (!e.getID().equals(PACK_ID)) return;
-        Player p = e.getPlayer();
-        status.put(p.getUniqueId(), e.getStatus());
-        if (!getConfig().getBoolean("mirror-status", true)) return;
-        // the other plugins wait for THEIR pack's status (SCP079 only draws captions once its pack "loaded"): answer for them
-        for (UUID id : new ArrayList<>(suppressed.getOrDefault(p.getUniqueId(), Set.of()))) fire(p, id, e.getStatus());
-    }
-
-    private void fire(Player p, UUID id, PlayerResourcePackStatusEvent.Status st) {
-        if (!p.isOnline()) return;
-        getServer().getPluginManager().callEvent(new PlayerResourcePackStatusEvent(p, id, st));
-    }
-
-    private static boolean terminal(PlayerResourcePackStatusEvent.Status s) {
-        return s != PlayerResourcePackStatusEvent.Status.ACCEPTED && s != PlayerResourcePackStatusEvent.Status.DOWNLOADED;
-    }
-
-    /** Send (or re-send after a rebuild) the combined pack. The same pack id replaces the old copy on the client. */
-    public void send(Player p) {
-        Built b = built;
-        if (b == null) return;
-        URI uri = uri(p, b);
-        if (uri == null) return;
-        status.remove(p.getUniqueId());
-        ResourcePackRequest.Builder req = ResourcePackRequest.resourcePackRequest()
-            .packs(ResourcePackInfo.resourcePackInfo(PACK_ID, uri, b.sha1()))
-            .replace(false)
-            .required(getConfig().getBoolean("required", false));
-        String prompt = getConfig().getString("prompt", "");
-        if (prompt != null && !prompt.isBlank()) req.prompt(MiniMessage.miniMessage().deserialize(prompt));
-        p.sendResourcePacks(req.build());
-    }
-
-    public URI uri(Player p, Built b) {
-        if (delivery.equals("url")) {
-            String u = getConfig().getString("url", "");
-            if (u == null || u.isBlank()) { getLogger().warning("delivery is url but url is empty; not sending the pack"); return null; }
-            return URI.create(u);
+            }
+            case "url" -> getLogger().info("Pack host: url - players get " + cfg.externalUrl() + " (upload plugins/PackCombiner/build/last_known_good.zip there after each build).");
+            default -> getLogger().info("Pack host: off - PackCombiner builds the pack but delivers nothing.");
         }
-        String host = getConfig().getString("public-host", "");
-        InetSocketAddress vh = p.getVirtualHost();
+    }
+
+    private synchronized void stopHttp() {
+        if (samePort != null) { samePort.uninstall(); samePort = null; }
+        if (dedicated != null) { dedicated.stop(); dedicated = null; }
+    }
+
+    /** The URL a player downloads {@code sha1} from; {@code vhost} is the address the player typed (null: the server's own). */
+    public URI urlFor(InetSocketAddress vhost, String sha1) {
+        String mode = cfg.httpMode();
+        if (mode.equals("url")) { String u = cfg.externalUrl(); return u == null || u.isBlank() ? null : URI.create(u); }
+        String path = (mode.equals("dedicated") ? "/pack/" : "/packcombiner/") + sha1 + ".zip";
+        String base = cfg.publicUrl();
+        if (!base.isEmpty()) return URI.create(base + path);
+        String host = cfg.publicHost();
         if (host.isBlank()) {
-            host = vh == null ? "" : vh.getHostString();
+            host = vhost == null ? "" : vhost.getHostString();
             int nul = host.indexOf('\0');
             if (nul >= 0) host = host.substring(0, nul);   // Forge/FML marker
             if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
         }
         if (host.isBlank()) host = Bukkit.getIp().isBlank() ? "localhost" : Bukkit.getIp();
         if (host.contains(":") && !host.startsWith("[")) host = "[" + host + "]";   // IPv6 literal
-        int port = getConfig().getInt("http-port", 25581);
-        if (delivery.equals("same-port")) {
+        int port = cfg.httpPort();
+        if (mode.equals("same-port")) {
             port = Bukkit.getPort();
-            if (getConfig().getString("public-host", "").isBlank() && vh != null && vh.getPort() > 0) port = vh.getPort();
+            if (cfg.publicHost().isBlank() && vhost != null && vhost.getPort() > 0) port = vhost.getPort();
         }
-        return URI.create("http://" + host + ":" + port + "/packcombiner/" + b.sha1() + ".zip");
-    }
-
-    public PlayerResourcePackStatusEvent.Status statusOf(Player p) { return status.get(p.getUniqueId()); }
-    public int suppressedCount(Player p) { return suppressed.getOrDefault(p.getUniqueId(), Set.of()).size(); }
-    public List<String> sourceLines() {
-        List<String> out = new ArrayList<>();
-        for (Spec s : specs()) out.add(s.priority() + "  " + s.id() + "  <-  " + plugins().toPath().relativize(s.file().toPath()));
-        return out;
+        return URI.create("http://" + host + ":" + port + path);
     }
 }

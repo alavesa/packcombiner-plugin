@@ -1,0 +1,25 @@
+# How the combined pack is hosted. Players download it from here.
+#
+#   same-port  - served on the Minecraft port itself (the default): nothing to open. Does NOT work behind Velocity/BungeeCord.
+#                URL: http://<host>:<minecraft port>/packcombiner/<sha1>.zip
+#   dedicated  - its own HTTP server on `port` below (must be open to players): GET|HEAD /pack/<sha1>.zip and GET /health.
+#   url        - you upload build/last_known_good.zip yourself; players get external-url.
+#   off        - build only, deliver nothing.
+mode: same-port
+
+# dedicated mode -------------------------------------------------------------
+bind-host: 0.0.0.0
+port: 25581
+threads: 4                       # bounded worker pool (1-64)
+socket-timeout-seconds: 30       # idle/slow clients are cut off
+max-concurrent-per-ip: 3         # more simultaneous downloads from one address get HTTP 429
+max-requests-per-minute-per-ip: 60   # 0 = unlimited
+trust-proxy-headers: false       # true behind a reverse proxy: the client address is read from X-Forwarded-For
+
+# What players are told to download -------------------------------------------
+# public-url: full base URL when a proxy/CDN sits in front, e.g. https://packs.example.com:25581 (no trailing path).
+public-url: ""
+# public-host: only the host name; empty = the name the player typed to connect.
+public-host: ""
+# url mode: the complete URL of the uploaded zip.
+external-url: ""

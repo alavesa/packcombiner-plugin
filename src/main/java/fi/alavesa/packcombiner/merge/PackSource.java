@@ -29,17 +29,23 @@ import java.util.zip.ZipFile;
  * (the combined pack targets ONE format, so it needs no overlays itself).
  *
  * @param id       short name for logs and the report (plugin or file name)
- * @param priority lower wins when two packs ship the same file and it cannot be merged
+ * @param priority HIGHER wins when two packs ship the same file and it cannot be merged (and is applied last)
  */
 public record PackSource(String id, int priority, Map<String, byte[]> files) {
     /** Zip bomb guards: one entry, and the whole pack. */
     static final long MAX_ENTRY = 256L << 20, MAX_TOTAL = 1024L << 20;
 
     public static PackSource read(String id, int priority, File zipOrDir, int targetFormat, Consumer<String> warn) throws IOException {
+        return read(id, priority, zipOrDir, targetFormat, 1, warn);
+    }
+
+    /** {@code targetMajor.targetMinor} is the pack format the combined pack declares (26.3 = 97.1). */
+    public static PackSource read(String id, int priority, File zipOrDir, int targetMajor, int targetMinor, Consumer<String> warn) throws IOException {
+        int targetFormat = targetMajor;
         Map<String, byte[]> raw = new TreeMap<>();
         if (zipOrDir.isDirectory()) readDir(zipOrDir.toPath(), raw, id, warn);
         else readZip(zipOrDir, raw, id, warn);
-        return new PackSource(id, priority, flatten(id, raw, targetFormat, warn));
+        return new PackSource(id, priority, flatten(id, raw, targetMajor, targetMinor, warn));
     }
 
     // ------------------------------------------------------------------ reading
@@ -110,7 +116,7 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
 
     // ------------------------------------------------------------------ normalising
 
-    private static Map<String, byte[]> flatten(String id, Map<String, byte[]> raw, int target, Consumer<String> warn) {
+    private static Map<String, byte[]> flatten(String id, Map<String, byte[]> raw, int target, int targetMinor, Consumer<String> warn) {
         Map<String, byte[]> files = stripWrapper(raw);
         byte[] mcmeta = files.get("pack.mcmeta");
         if (mcmeta == null) warn.accept(id + ": no pack.mcmeta (still merged, assets/ is what counts)");
@@ -125,7 +131,7 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
                     JsonObject o = el.getAsJsonObject();
                     String dir = o.get("directory").getAsString();
                     overlayDirs.add(dir);
-                    if (covers(o, target)) applied.add(dir);
+                    if (covers(o, target, targetMinor)) applied.add(dir);
                 }
             } catch (RuntimeException e) {
                 warn.accept(id + ": pack.mcmeta is not valid JSON (" + e.getMessage() + "), overlays ignored");
@@ -148,7 +154,7 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
         }
         // a resource pack is pack.mcmeta, pack.png and assets/: reports, readmes and licences next to them are not content
         result.keySet().removeIf(k -> !(k.equals("pack.mcmeta") || k.equals("pack.png") || k.startsWith("assets/")));
-        if (!applied.isEmpty()) warn.accept(id + ": overlay(s) " + applied + " folded into the pack root (format " + target + ")");
+        if (!applied.isEmpty()) warn.accept(id + ": overlay(s) " + applied + " folded into the pack root (format " + target + "." + targetMinor + ")");
         return result;
     }
 
@@ -168,23 +174,31 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
         return out;
     }
 
-    /** Does an overlay entry's format range include {@code target}? Understands min_format/max_format as number or [major, minor]. */
-    static boolean covers(JsonObject entry, int target) {
-        Integer min = major(entry.get("min_format")), max = major(entry.get("max_format"));
+    /** Does an overlay entry's format range include {@code target.minor}? See {@link #bound}. */
+    static boolean covers(JsonObject entry, int target) { return covers(entry, target, 1); }
+
+    static boolean covers(JsonObject entry, int target, int targetMinor) {
+        int[] min = bound(entry.get("min_format"), false), max = bound(entry.get("max_format"), true);
         if (min == null && max == null && entry.has("formats")) {   // legacy: a number, a [min, max] pair or {"min_inclusive","max_inclusive"}
             JsonElement f = entry.get("formats");
-            if (f.isJsonPrimitive()) { min = max = f.getAsInt(); }
-            else if (f.isJsonArray() && f.getAsJsonArray().size() >= 2) { min = f.getAsJsonArray().get(0).getAsInt(); max = f.getAsJsonArray().get(1).getAsInt(); }
-            else if (f.isJsonObject()) { min = major(f.getAsJsonObject().get("min_inclusive")); max = major(f.getAsJsonObject().get("max_inclusive")); }
+            if (f.isJsonPrimitive()) { min = bound(f, false); max = bound(f, true); }
+            else if (f.isJsonArray() && f.getAsJsonArray().size() >= 2) { min = bound(f.getAsJsonArray().get(0), false); max = bound(f.getAsJsonArray().get(1), true); }
+            else if (f.isJsonObject()) { min = bound(f.getAsJsonObject().get("min_inclusive"), false); max = bound(f.getAsJsonObject().get("max_inclusive"), true); }
         }
         if (min == null && max == null) return false;
-        return (min == null || target >= min) && (max == null || target <= max);
+        return (min == null || compare(target, targetMinor, min) >= 0) && (max == null || compare(target, targetMinor, max) <= 0);
     }
 
-    static Integer major(JsonElement e) {
+    private static int compare(int major, int minor, int[] b) { return major != b[0] ? Integer.compare(major, b[0]) : Integer.compare(minor, b[1]); }
+
+    /**
+     * A format bound as {major, minor}. A bare number N is N.0 as a minimum and N.(any) as a maximum (CCTV's overlay
+     * min 97 / max 97 covers 26.3's 97.1 and that pack is verified on a 26.3 client); [N, M] is exact.
+     */
+    static int[] bound(JsonElement e, boolean max) {
         if (e == null || e.isJsonNull()) return null;
-        if (e.isJsonPrimitive()) return e.getAsInt();
-        if (e.isJsonArray() && e.getAsJsonArray().size() > 0) return e.getAsJsonArray().get(0).getAsInt();
+        if (e.isJsonPrimitive()) return new int[]{e.getAsInt(), max ? Integer.MAX_VALUE : 0};
+        if (e.isJsonArray() && e.getAsJsonArray().size() > 0) { var a = e.getAsJsonArray(); return new int[]{a.get(0).getAsInt(), a.size() > 1 ? a.get(1).getAsInt() : (max ? Integer.MAX_VALUE : 0)}; }
         return null;
     }
 

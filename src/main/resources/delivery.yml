@@ -1,0 +1,29 @@
+# How and when players get the combined pack.
+
+# CONFIGURATION - pushed on the loading screen (AsyncPlayerConnectionConfigureEvent), before the player spawns: no texture pop-in.
+# JOIN          - pushed after the player joined (join-delay-ticks later).
+send-phase: CONFIGURATION
+join-delay-ticks: 0
+# CONFIGURATION only: wait up to this many seconds on the loading screen for the client's answer (0 = do not wait).
+config-phase-wait-seconds: 0
+
+# required: the client's prompt says the pack is mandatory AND players whose client does not load it are disconnected.
+# (Paper's required flag only changes the prompt; the disconnect is PackCombiner's.)
+required: false
+# MiniMessage text on the download prompt; empty = none.
+prompt: ""
+kick-on-failure: true
+kick-grace-ticks: 20
+# Players with this permission are never disconnected.
+bypass-permission: packcombiner.bypass
+
+# Retry a failed download / invalid URL this many times before giving up (and before kicking, if required).
+retry-attempts: 1
+retry-delay-ticks: 100
+
+# Hold back the OTHER plugins' own pack pushes (they are inside the combined pack). Only while a good combined pack is delivered.
+suppress-other-packs: true
+# Pack ids (UUID) or URL fragments that are let through anyway, e.g. a third-party pack that is not merged.
+allow-through: []
+# When the combined pack settles, tell the plugins whose pack was held back ("your pack loaded") so features waiting for it work.
+mirror-status: true

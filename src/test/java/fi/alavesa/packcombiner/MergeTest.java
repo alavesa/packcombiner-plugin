@@ -114,7 +114,7 @@ class MergeTest {
     @Test void pluginWithMissingAnchorIsLeftOutWhole() throws Exception {
         String path = "assets/minecraft/shaders/core/text.vsh";
         String odd = patched(VANILLA_VSH, "ODD").replace("    texCoord0 = UV0;\n", "    texCoord0 = UV0 * 2.0;\n");   // its second block now follows a line the base lacks
-        var r = merger().merge(List.of(src("cctv", 1, Map.of(path, patched(VANILLA_VSH, "CCTV"))), src("odd", 2, Map.of(path, odd))));
+        var r = merger().merge(List.of(src("cctv", 2, Map.of(path, patched(VANILLA_VSH, "CCTV"))), src("odd", 1, Map.of(path, odd))));
         String out = text(r, path);
         assertTrue(out.contains("CCTV BEGIN"));
         assertFalse(out.contains("ODD BEGIN"), "no half-applied plugin: its #include would be without its call");
@@ -133,8 +133,9 @@ class MergeTest {
     @Test void unmarkedDifferentShadersPriorityWins() throws Exception {
         String path = "assets/minecraft/shaders/core/position.fsh";
         var r = merger().merge(List.of(src("a", 2, Map.of(path, "A")), src("b", 1, Map.of(path, "B"))));
-        assertEquals("B", text(r, path));
+        assertEquals("A", text(r, path), "the HIGHER priority number wins");
         assertEquals(1, r.conflicts());
+        assertTrue(r.warnings().stream().anyMatch(w -> w.contains("[SHADER CONFLICT]")), r.warnings().toString());
     }
 
     @Test void itemDefinitionsOfTwoPacksKeepEveryVariant() throws Exception {
@@ -145,7 +146,7 @@ class MergeTest {
             {"model":{"type":"minecraft:select","property":"minecraft:custom_model_data","cases":[{"when":"cam","model":{"type":"minecraft:model","model":"cctv:cam"}},{"when":"gun_a","model":{"type":"minecraft:model","model":"fa:gun_a"}}],"fallback":{"type":"minecraft:model","model":"minecraft:item/paper"}}}""";
         String c = """
             {"model":{"type":"minecraft:model","model":"minecraft:item/paper"}}""";
-        var r = merger().merge(List.of(src("fa", 1, Map.of(path, a)), src("cctv", 2, Map.of(path, b)), src("plain", 3, Map.of(path, c))));
+        var r = merger().merge(List.of(src("fa", 3, Map.of(path, a)), src("cctv", 2, Map.of(path, b)), src("plain", 1, Map.of(path, c))));
         JsonObject o = JsonParser.parseString(text(r, path)).getAsJsonObject();
         var cases = o.getAsJsonObject("model").getAsJsonArray("cases");
         assertEquals(2, cases.size());
@@ -161,20 +162,20 @@ class MergeTest {
             {"model":{"type":"minecraft:select","property":"minecraft:custom_model_data","cases":[{"when":"x","model":{"type":"minecraft:model","model":"a:x"}}]}}""";
         String rng = """
             {"model":{"type":"minecraft:range_dispatch","property":"minecraft:custom_model_data","entries":[{"threshold":5,"model":{"type":"minecraft:model","model":"b:five"}}],"fallback":{"type":"minecraft:model","model":"minecraft:item/carrot_on_a_stick"}}}""";
-        var r = merger().merge(List.of(src("a", 1, Map.of(path, sel)), src("b", 2, Map.of(path, rng))));
+        var r = merger().merge(List.of(src("a", 2, Map.of(path, sel)), src("b", 1, Map.of(path, rng))));
         JsonObject m = JsonParser.parseString(text(r, path)).getAsJsonObject().getAsJsonObject("model");
         assertEquals("minecraft:select", m.get("type").getAsString());
         assertEquals("minecraft:range_dispatch", m.getAsJsonObject("fallback").get("type").getAsString());
-        assertTrue(r.warnings().isEmpty(), r.warnings().toString());
+        assertTrue(r.warnings().stream().noneMatch(w -> !w.contains("DANGLING REFERENCE")), r.warnings().toString());   // the fixture's models are not shipped
     }
 
     @Test void langFontAtlasSoundsAreUnions() throws Exception {
         var r = merger().merge(List.of(
-            src("a", 1, Map.of("assets/minecraft/lang/en_us.json", "{\"a\":\"1\",\"k\":\"A\"}",
+            src("a", 2, Map.of("assets/minecraft/lang/en_us.json", "{\"a\":\"1\",\"k\":\"A\"}",
                 "assets/minecraft/font/default.json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\"x\":1}}]}",
                 "assets/minecraft/atlases/blocks.json", "{\"sources\":[{\"type\":\"directory\",\"source\":\"a\",\"prefix\":\"a/\"}]}",
                 "assets/a/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\"]}}")),
-            src("b", 2, Map.of("assets/minecraft/lang/en_us.json", "{\"b\":\"2\",\"k\":\"B\"}",
+            src("b", 1, Map.of("assets/minecraft/lang/en_us.json", "{\"b\":\"2\",\"k\":\"B\"}",
                 "assets/minecraft/font/default.json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\"x\":1}},{\"type\":\"bitmap\",\"file\":\"b:f.png\",\"chars\":[\"x\"]}]}",
                 "assets/minecraft/atlases/blocks.json", "{\"sources\":[{\"type\":\"directory\",\"source\":\"b\",\"prefix\":\"b/\"}]}",
                 "assets/a/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\",\"a:two\"],\"replace\":true},\"other\":{\"sounds\":[\"b:z\"]}}"))));
@@ -200,8 +201,8 @@ class MergeTest {
 
     @Test void identicalFilesAreWrittenOnceAndTexturesConflictByPriority() throws Exception {
         var r = merger().merge(List.of(
-            src("a", 2, Map.of("assets/x/textures/t.png", "same", "assets/x/textures/u.png", "from-a")),
-            src("b", 1, Map.of("assets/x/textures/t.png", "same", "assets/x/textures/u.png", "from-b"))));
+            src("a", 1, Map.of("assets/x/textures/t.png", "same", "assets/x/textures/u.png", "from-a")),
+            src("b", 2, Map.of("assets/x/textures/t.png", "same", "assets/x/textures/u.png", "from-b"))));
         assertEquals("from-b", text(r, "assets/x/textures/u.png"));
         assertEquals(1, r.conflicts());
         assertEquals(3, r.files(), "t.png, u.png, pack.mcmeta");
@@ -214,14 +215,16 @@ class MergeTest {
         var r2 = merger().merge(List.of(s2, s1));
         assertEquals(r1.sha1(), r2.sha1());
         var mc = JsonParser.parseString(text(r1, "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
-        assertEquals(97, mc.get("pack_format").getAsInt());
-        assertEquals(97, mc.get("min_format").getAsInt());
+        assertEquals("[97,1]", mc.get("min_format").toString());
+        assertEquals("[97,1]", mc.get("max_format").toString());
+        assertFalse(mc.has("pack_format"), "no legacy pack_format unless asked for");
+        assertFalse(mc.has("supported_formats"));
     }
 
-    @Test void invalidJsonFallsBackToPriority() throws Exception {
-        var r = merger().merge(List.of(src("a", 1, Map.of("assets/x/lang/en_us.json", "{\"a\":")), src("b", 2, Map.of("assets/x/lang/en_us.json", "{\"b\":\"2\"}"))));
-        assertFalse(r.warnings().isEmpty());
-        assertEquals(1, r.conflicts());
+    @Test void invalidJsonIsQuarantinedWithItsLineAndTheRestStillMerges() throws Exception {
+        var r = merger().merge(List.of(src("a", 2, Map.of("assets/x/lang/en_us.json", "{\n\"a\":\n")), src("b", 1, Map.of("assets/x/lang/en_us.json", "{\"b\":\"2\"}"))));
+        assertTrue(r.entries().stream().anyMatch(e -> e.type().equals("QUARANTINED") && e.detail().contains("line")), r.entries().toString());
+        assertEquals("2", JsonParser.parseString(text(r, "assets/x/lang/en_us.json")).getAsJsonObject().get("b").getAsString());
     }
 
     // ------------------------------------------------------------------ reading

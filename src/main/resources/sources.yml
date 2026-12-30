@@ -1,0 +1,39 @@
+# Which packs are merged, and in what order. HIGHER priority wins a clash nothing can merge (a texture, a model body) and
+# is applied last. Equal priorities: alphabetical by id. /packcombiner add|remove|enable|disable|priority edit this file
+# (it is rewritten, comments are kept).
+#
+# Four ways in:
+#   1. plugins that call the PackCombinerService (Firearms, SuperbVehicles, SCP079, CCTV ...) - nothing to configure
+#   2. the `sources:` list below - any zip or folder, also from plugins that know nothing about PackCombiner
+#   3. the manual-packs/ folder: drop a .zip or an unzipped pack in; "100_base_ui.zip" gets priority 100, no prefix = manual-base-priority
+#   4. auto-discovery of pack zips in other plugins' data folders (config.yml build.auto-discover)
+# overrides/ is a folder of raw assets/ files that always win (overrides-priority).
+
+sources: {}
+#  my_extra:
+#    type: ZIP              # ZIP | FOLDER | PLUGIN_API (PLUGIN_API only retunes a service-registered id)
+#    path: ../Firearms/resourcepack.zip   # relative to plugins/PackCombiner/ (or absolute)
+#    priority: 520
+#    enabled: true
+#    required: false        # true: if this source is missing/unreadable the build fails and the last good pack stays
+
+# Overrides of everything else, by source id (set by /packcombiner priority <id> <n>).
+priorities: {}
+
+# Source ids switched off (set by /packcombiner disable <id>).
+disabled: []
+
+# Default priorities of plugins by id (the plugin name in lower case).
+default-priorities:
+  facility: 100
+  cctv: 200
+  scp079: 300
+  superbvehicles: 400
+  firearms: 500
+
+# Any plugin not listed above.
+auto-priority: 450
+# manual-packs/ entries without a numeric filename prefix.
+manual-base-priority: 600
+# The overrides/ folder.
+overrides-priority: 1000
