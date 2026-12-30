@@ -1,0 +1,12 @@
+name: PackCombiner
+version: '${version}'
+main: fi.alavesa.packcombiner.PackCombinerPlugin
+api-version: '26.3'
+description: Merges the resource packs of every plugin into ONE pack and delivers it to every player through the Minecraft port.
+author: Piia Alavesa
+dependencies:
+  server: {}
+permissions:
+  packcombiner.admin:
+    description: Every /packcombiner command.
+    default: op

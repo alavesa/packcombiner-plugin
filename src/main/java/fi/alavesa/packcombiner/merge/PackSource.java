@@ -1,0 +1,206 @@
+package fi.alavesa.packcombiner.merge;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+/**
+ * One resource pack read into memory as {@code path -> bytes}, cleaned up the way Minecraft expects it:
+ * forward slashes, no directory entries, no editor/OS junk, no path that escapes the pack ({@code ../}), a wrapper
+ * folder around the pack stripped, and the overlay directories that apply to the target format laid over the root
+ * (the combined pack targets ONE format, so it needs no overlays itself).
+ *
+ * @param id       short name for logs and the report (plugin or file name)
+ * @param priority lower wins when two packs ship the same file and it cannot be merged
+ */
+public record PackSource(String id, int priority, Map<String, byte[]> files) {
+    /** Zip bomb guards: one entry, and the whole pack. */
+    static final long MAX_ENTRY = 256L << 20, MAX_TOTAL = 1024L << 20;
+
+    public static PackSource read(String id, int priority, File zipOrDir, int targetFormat, Consumer<String> warn) throws IOException {
+        Map<String, byte[]> raw = new TreeMap<>();
+        if (zipOrDir.isDirectory()) readDir(zipOrDir.toPath(), raw, id, warn);
+        else readZip(zipOrDir, raw, id, warn);
+        return new PackSource(id, priority, flatten(id, raw, targetFormat, warn));
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    private static void readZip(File zip, Map<String, byte[]> out, String id, Consumer<String> warn) throws IOException {
+        long total = 0;
+        try (ZipFile z = new ZipFile(zip)) {
+            for (ZipEntry e : Collections.list(z.entries())) {
+                if (e.isDirectory()) continue;
+                String name = cleanName(e.getName());
+                if (name == null) { if (!junk(e.getName())) warn.accept(id + ": skipped unsafe entry '" + e.getName() + "'"); continue; }
+                if (e.getSize() > MAX_ENTRY) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
+                byte[] data;
+                try (InputStream in = z.getInputStream(e)) { data = readLimited(in); }
+                if (data == null) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
+                total += data.length;
+                if (total > MAX_TOTAL) throw new IOException(id + ": pack is over 1 GB uncompressed");
+                put(out, name, data, id, warn);
+            }
+        }
+    }
+
+    private static void readDir(Path root, Map<String, byte[]> out, String id, Consumer<String> warn) throws IOException {
+        long total = 0;
+        List<Path> all;
+        try (Stream<Path> s = Files.walk(root)) { all = s.filter(Files::isRegularFile).sorted().toList(); }
+        for (Path p : all) {
+            String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+            String name = cleanName(rel);
+            if (name == null) continue;
+            if (Files.size(p) > MAX_ENTRY) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
+            byte[] data = Files.readAllBytes(p);
+            total += data.length;
+            if (total > MAX_TOTAL) throw new IOException(id + ": pack is over 1 GB uncompressed");
+            put(out, name, data, id, warn);
+        }
+    }
+
+    private static byte[] readLimited(InputStream in) throws IOException {
+        var buf = new java.io.ByteArrayOutputStream();
+        byte[] chunk = new byte[64 * 1024];
+        long n = 0;
+        for (int r; (r = in.read(chunk)) > 0; ) { n += r; if (n > MAX_ENTRY) return null; buf.write(chunk, 0, r); }
+        return buf.toByteArray();
+    }
+
+    private static void put(Map<String, byte[]> out, String name, byte[] data, String id, Consumer<String> warn) {
+        // a macOS-made zip can hold Foo.png and foo.png: both are one file on Windows/macOS but two on Linux
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String k : out.keySet()) if (k.toLowerCase(Locale.ROOT).equals(lower) && !k.equals(name)) { warn.accept(id + ": '" + name + "' and '" + k + "' differ only by case"); break; }
+        out.put(name, data);
+    }
+
+    /** Normalised entry name, or null for junk / paths that leave the pack. */
+    static String cleanName(String raw) {
+        String n = raw.replace('\\', '/');
+        if (n.startsWith("/") || junk(n)) return null;   // absolute paths are never legitimate in a pack
+        for (String part : n.split("/")) if (part.equals("..") || part.equals(".") || part.isEmpty() || part.indexOf(':') >= 0 || part.indexOf('\0') >= 0) return null;
+        return n;
+    }
+
+    static boolean junk(String name) {
+        String n = name.replace('\\', '/');
+        String last = n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+        return n.startsWith("__MACOSX/") || n.contains("/__MACOSX/") || n.startsWith(".git/") || last.equals(".ds_store") || last.equals("thumbs.db")
+            || last.equals("desktop.ini") || last.startsWith("._") || last.endsWith("~") || last.endsWith(".bbmodel") || last.endsWith(".psd") || last.endsWith(".kra");
+    }
+
+    // ------------------------------------------------------------------ normalising
+
+    private static Map<String, byte[]> flatten(String id, Map<String, byte[]> raw, int target, Consumer<String> warn) {
+        Map<String, byte[]> files = stripWrapper(raw);
+        byte[] mcmeta = files.get("pack.mcmeta");
+        if (mcmeta == null) warn.accept(id + ": no pack.mcmeta (still merged, assets/ is what counts)");
+        List<String> overlayDirs = new ArrayList<>(), applied = new ArrayList<>();
+        if (mcmeta != null) {
+            try {
+                JsonObject root = JsonParser.parseString(text(mcmeta)).getAsJsonObject();
+                JsonObject overlays = root.has("overlays") && root.get("overlays").isJsonObject() ? root.getAsJsonObject("overlays") : null;
+                JsonArray entries = overlays != null && overlays.has("entries") && overlays.get("entries").isJsonArray() ? overlays.getAsJsonArray("entries") : new JsonArray();
+                for (JsonElement el : entries) {
+                    if (!el.isJsonObject() || !el.getAsJsonObject().has("directory")) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    String dir = o.get("directory").getAsString();
+                    overlayDirs.add(dir);
+                    if (covers(o, target)) applied.add(dir);
+                }
+            } catch (RuntimeException e) {
+                warn.accept(id + ": pack.mcmeta is not valid JSON (" + e.getMessage() + "), overlays ignored");
+            }
+        }
+        // later entries in pack.mcmeta win over earlier ones, like in the game
+        Map<String, byte[]> result = new TreeMap<>();
+        for (Map.Entry<String, byte[]> e : files.entrySet()) {
+            boolean inOverlay = false;
+            for (String d : overlayDirs) if (e.getKey().startsWith(d + "/")) { inOverlay = true; break; }
+            if (!inOverlay) result.put(e.getKey(), e.getValue());
+        }
+        for (String dir : applied) {
+            for (Map.Entry<String, byte[]> e : files.entrySet()) {
+                if (!e.getKey().startsWith(dir + "/")) continue;
+                String rel = e.getKey().substring(dir.length() + 1);
+                if (rel.equals("pack.mcmeta")) continue;
+                result.put(rel, e.getValue());
+            }
+        }
+        // a resource pack is pack.mcmeta, pack.png and assets/: reports, readmes and licences next to them are not content
+        result.keySet().removeIf(k -> !(k.equals("pack.mcmeta") || k.equals("pack.png") || k.startsWith("assets/")));
+        if (!applied.isEmpty()) warn.accept(id + ": overlay(s) " + applied + " folded into the pack root (format " + target + ")");
+        return result;
+    }
+
+    /** A pack whose files sit in one wrapper folder ("MyPack/pack.mcmeta") is moved up to the root. */
+    private static Map<String, byte[]> stripWrapper(Map<String, byte[]> files) {
+        if (files.containsKey("pack.mcmeta") || files.keySet().stream().anyMatch(k -> k.startsWith("assets/"))) return files;
+        String wrapper = null;
+        for (String k : files.keySet()) {
+            int s = k.indexOf('/');
+            if (s < 0) return files;
+            String top = k.substring(0, s);
+            if (wrapper == null) wrapper = top; else if (!wrapper.equals(top)) return files;
+        }
+        if (wrapper == null) return files;
+        Map<String, byte[]> out = new TreeMap<>();
+        for (Map.Entry<String, byte[]> e : files.entrySet()) out.put(e.getKey().substring(wrapper.length() + 1), e.getValue());
+        return out;
+    }
+
+    /** Does an overlay entry's format range include {@code target}? Understands min_format/max_format as number or [major, minor]. */
+    static boolean covers(JsonObject entry, int target) {
+        Integer min = major(entry.get("min_format")), max = major(entry.get("max_format"));
+        if (min == null && max == null && entry.has("formats")) {   // legacy: a number, a [min, max] pair or {"min_inclusive","max_inclusive"}
+            JsonElement f = entry.get("formats");
+            if (f.isJsonPrimitive()) { min = max = f.getAsInt(); }
+            else if (f.isJsonArray() && f.getAsJsonArray().size() >= 2) { min = f.getAsJsonArray().get(0).getAsInt(); max = f.getAsJsonArray().get(1).getAsInt(); }
+            else if (f.isJsonObject()) { min = major(f.getAsJsonObject().get("min_inclusive")); max = major(f.getAsJsonObject().get("max_inclusive")); }
+        }
+        if (min == null && max == null) return false;
+        return (min == null || target >= min) && (max == null || target <= max);
+    }
+
+    static Integer major(JsonElement e) {
+        if (e == null || e.isJsonNull()) return null;
+        if (e.isJsonPrimitive()) return e.getAsInt();
+        if (e.isJsonArray() && e.getAsJsonArray().size() > 0) return e.getAsJsonArray().get(0).getAsInt();
+        return null;
+    }
+
+    static String text(byte[] b) {
+        String s = new String(b, StandardCharsets.UTF_8);
+        return s.startsWith("﻿") ? s.substring(1) : s;
+    }
+
+    /** The signature of a file for change detection: size + mtime of the zip or the newest file of a folder. */
+    public static String signature(File f) {
+        if (f.isFile()) return f.length() + ":" + f.lastModified();
+        if (!f.isDirectory()) return "missing";
+        long newest = 0, size = 0;
+        try (Stream<Path> s = Files.walk(f.toPath())) {
+            for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator) { newest = Math.max(newest, p.toFile().lastModified()); size += p.toFile().length(); }
+        } catch (IOException ignored) { }
+        return size + ":" + newest;
+    }
+}

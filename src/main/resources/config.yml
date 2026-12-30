@@ -1,0 +1,36 @@
+# PackCombiner: merges the resource packs of every plugin into ONE pack and sends that to every player.
+
+# How the combined pack reaches players:
+#   same-port  served on the Minecraft port itself - nothing to open (does not work behind Velocity/BungeeCord)
+#   self       own HTTP port (http-port below), must be open to players
+#   url        you upload plugins/PackCombiner/packcombiner-pack.zip yourself; url below points at it
+delivery: same-port
+http-port: 25581
+public-host: ""          # host players use to reach this server; empty = the name they typed to connect
+url: ""
+required: false
+prompt: ""               # MiniMessage text shown on the download prompt
+
+# Target pack format. Overlay folders of the source packs that cover it are folded into the root.
+format: 97
+
+# Stop the OTHER plugins' packs from reaching players (they are inside the combined pack). The plugins still think
+# they sent theirs: their "pack loaded" events are replayed when the combined pack finishes loading.
+suppress-other-packs: true
+# Pack ids (UUID) or URL fragments that are let through anyway, e.g. a pack of a plugin that is not merged
+allow-through: []
+mirror-status: true
+
+# Which packs are merged
+auto-discover: true      # every .zip with a pack.mcmeta or assets/ in a plugin's data folder (2 levels deep)
+exclude: []              # parts of a path (relative to plugins/) to skip, e.g. "SuperbVehicles/pack/old"
+# Extra packs: path relative to plugins/ (or absolute), zip or folder. Lower priority number wins an unmergeable clash.
+sources: []
+#  - id: lab
+#    path: ../packs/lab.zip
+#    priority: 10
+# Plugins (by auto id) in order of priority, highest first; the rest follow alphabetically
+priority: []
+
+# Seconds between checks for a plugin having rewritten its pack. A change must stay put for one more check.
+check-seconds: 5
