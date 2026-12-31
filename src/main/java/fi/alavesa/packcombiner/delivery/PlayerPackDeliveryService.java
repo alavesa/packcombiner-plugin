@@ -246,7 +246,7 @@ public final class PlayerPackDeliveryService implements Listener {
                     Bukkit.getScheduler().runTask(plugin, () -> fire(p, id, settled));
             });
         if (why != null) plugin.getLogger().warning("Could not hold back other packs for " + p.getName() + ": " + why);
-        else st.holding = true;
+        else { st.holding = true; if (plugin.config().debug()) plugin.getLogger().info("holding back other packs for " + p.getName() + ", pipeline " + PushFilter.pipelineNames(p)); }
     }
 
     public void releaseAll() { for (Player p : Bukkit.getOnlinePlayers()) PushFilter.uninstall(p); }

@@ -8,8 +8,9 @@ pack:
   description: "Combined server resource pack"
   # Minecraft 26.3 = resource format 97.1. Written as min_format and max_format (the legacy supported_formats key is not used).
   format: [97, 1]
-  # Set to a number (e.g. 88) to ALSO write pack.mcmeta pack.pack_format for old clients. 0 = do not write it.
-  legacy-pack-format: 0
+  # 97 (default): pack.mcmeta = {pack_format: 97, min_format: 97, max_format: 97} - the exact form of every plugin pack that
+  # is known to load on 26.3 clients. 0: min_format/max_format as [major, minor] arrays [97, 1] and no pack_format (also loads).
+  legacy-pack-format: 97
 
 build:
   # Several plugins announcing their packs inside this window (ticks) cause ONE build.

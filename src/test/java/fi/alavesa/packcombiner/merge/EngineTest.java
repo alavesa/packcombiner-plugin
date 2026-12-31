@@ -168,14 +168,15 @@ class EngineTest {
         }
     }
 
-    @Test void mcmetaIs971AndLegacyFormatOnlyWhenAsked() throws Exception {
-        MergeRules legacy = new MergeRules("d", 97, 1, 88, MergeRules.ShaderPolicy.BLOCK_MERGE, Map.of(), MergeRules.SoundsPolicy.APPEND_SOUNDS_ARRAY, MergeRules.InvalidJson.QUARANTINE_FILE, List.of(), 245L << 20, Set.of("png"));
-        JsonObject p = JsonParser.parseString(text(new PackMerger(legacy).merge(List.of()), "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
-        assertEquals(88, p.get("pack_format").getAsInt());
+    @Test void mcmetaDefaultsToTheProvenIntegerFormAndArraysAreOptIn() throws Exception {
+        MergeRules withArrays = new MergeRules("d", 97, 1, 0, MergeRules.ShaderPolicy.BLOCK_MERGE, Map.of(), MergeRules.SoundsPolicy.APPEND_SOUNDS_ARRAY, MergeRules.InvalidJson.QUARANTINE_FILE, List.of(), 245L << 20, Set.of("png"));
+        JsonObject p = JsonParser.parseString(text(new PackMerger(withArrays).merge(List.of()), "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
+        assertFalse(p.has("pack_format"));
         assertEquals("[97,1]", p.get("min_format").toString());
         JsonObject d = JsonParser.parseString(text(new PackMerger(MergeRules.defaults()).merge(List.of()), "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
-        assertFalse(d.has("pack_format"));
-        assertEquals("[97,1]", d.get("max_format").toString());
+        assertEquals(97, d.get("pack_format").getAsInt());
+        assertEquals(97, d.get("min_format").getAsInt());
+        assertEquals(97, d.get("max_format").getAsInt());
     }
 
     @Test void higherPriorityWinsAndTiesAreAlphabetical() throws Exception {

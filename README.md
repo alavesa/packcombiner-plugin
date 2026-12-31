@@ -64,6 +64,20 @@ An id therefore belongs to exactly one mechanism per send decision. Where they c
 ## Install / update
 Put `packcombiner-<version>.jar` in `plugins/` (**delete older copies**), restart. Other plugins can keep their own pack hosting on: their pushes are held back and, if PackCombiner cannot build or deliver, **nothing is held back**.
 
+## 0.2.1 - why the combined pack "failed to load" (found on a real 26.3 client)
+Players did not get a bad zip, they got a **reload loop**: the client reloaded its resource packs every ~5 seconds with the combined
+pack AND 6-10 other plugins' packs stacked on top. The filter that is meant to hold those packs back never saw them, because Paper's
+`Player#sendResourcePacks` sends the pack packets **inside a `ClientboundBundlePacket`** and the filter only looked at single packets.
+It now opens bundles and drops only the other plugins' push/pop packets. Verified: 2 client reloads (startup + the combined pack), every
+other pack held back exactly once, no re-push loop. `pack.mcmeta` is written as `pack_format` + integer `min_format`/`max_format` (the form
+of every plugin pack known to load); `[97,1]` arrays also load and are available with `pack.legacy-pack-format: 0`.
+
+New: `/packcombiner verify` (disk SHA-1 == advertised, every entry read back with CRC, every JSON, shader includes + markers, dangling
+references, real HTTP HEAD/GET of the download URL, stale hash = 404, push filter installed for every online player) and the same read-back
+runs on every build before it may replace the served pack. `/packcombiner selftest-push <player>` pushes a throwaway pack to prove the
+filter holds it back. Loopback/wildcard `public-url`/`public-host` is warned about. Two packs overriding one VANILLA post effect get a
+`[POST-EFFECT CONFLICT]` warning (all plugin post effects are namespaced, so in practice they never collide).
+
 ## Limits / not verified
 - Same-port delivery does not work behind Velocity/BungeeCord (use `dedicated` or `url`). Per-IP limits apply to the dedicated server only.
 - Packs pushed before the player joins by other plugins (configuration phase) are not intercepted; the server's own `server.properties` pack is untouched.

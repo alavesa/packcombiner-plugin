@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "fi.alavesa"
-version = "0.2.0"
+version = "0.2.1"
 
 repositories {
     mavenCentral()
@@ -16,6 +16,7 @@ dependencies {
     // The server's own netty, compile-only: same-port delivery and the pack-push filter hook its channels.
     compileOnly(fileTree("libs") { include("netty-*.jar") })
 
+    testImplementation(fileTree("libs") { include("netty-*.jar") })
     testImplementation("io.papermc.paper:paper-api:26.3.build.258-stable")
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")

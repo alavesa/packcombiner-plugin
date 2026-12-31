@@ -21,7 +21,7 @@ public record MergeRules(String description, int formatMajor, int formatMinor, i
     public static final long MAX_SIZE_CEILING = 250L << 20;
 
     public static MergeRules defaults() {
-        return new MergeRules("PackCombiner", 97, 1, 0, ShaderPolicy.BLOCK_MERGE, Map.of(), SoundsPolicy.APPEND_SOUNDS_ARRAY,
+        return new MergeRules("PackCombiner", 97, 1, 97, ShaderPolicy.BLOCK_MERGE, Map.of(), SoundsPolicy.APPEND_SOUNDS_ARRAY,
             InvalidJson.QUARANTINE_FILE, List.of(), 245L << 20, Set.of("png", "ogg"));
     }
 

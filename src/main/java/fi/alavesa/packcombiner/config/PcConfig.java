@@ -125,7 +125,7 @@ public final class PcConfig {
         Set<String> stored = new java.util.HashSet<>();
         for (String e : rules.getStringList("stored-extensions")) stored.add(e.toLowerCase(Locale.ROOT).replace(".", ""));
         if (!rules.contains("stored-extensions")) stored = d.storedExtensions();
-        return new MergeRules(description(), formatMajor(), formatMinor(), Math.max(0, main.getInt("pack.legacy-pack-format", 0)), sp, pins, so, ij, rules.getStringList("exclude-globs"), max, stored);
+        return new MergeRules(description(), formatMajor(), formatMinor(), Math.max(0, main.getInt("pack.legacy-pack-format", 97)), sp, pins, so, ij, rules.getStringList("exclude-globs"), max, stored);
     }
 
     private static <E extends Enum<E>> E parse(Class<E> type, String s, E def) {

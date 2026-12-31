@@ -24,8 +24,8 @@ import java.util.function.Predicate;
  */
 public final class PushFilter extends ChannelDuplexHandler {
     private static final String NAME = "packcombiner_push_filter";
-    private static final String PUSH = "net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket";
-    private static final String POP = "net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket";
+    static String PUSH = "net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket";
+    static String POP = "net.minecraft.network.protocol.common.ClientboundResourcePackPopPacket";
 
     private final UUID ownId;
     private final Predicate<String[]> allow;               // {uuid, url} -> let this push through?
@@ -34,6 +34,9 @@ public final class PushFilter extends ChannelDuplexHandler {
     private PushFilter(UUID ownId, Predicate<String[]> allow, BiConsumer<UUID, String> onSuppressed) {
         this.ownId = ownId; this.allow = allow; this.onSuppressed = onSuppressed;
     }
+
+    /** For tests: a filter that is not part of a live connection. */
+    static PushFilter forTest(UUID ownId, Predicate<String[]> allow, BiConsumer<UUID, String> onSuppressed) { return new PushFilter(ownId, allow, onSuppressed); }
 
     /** Is the packet class available on this server? Checked once at startup so a mismatch is reported, not silent. */
     public static String check() {
@@ -58,6 +61,12 @@ public final class PushFilter extends ChannelDuplexHandler {
         }
     }
 
+    /** The handler names of the player's connection pipeline, head to tail (diagnostics: /packcombiner verify and debug logging). */
+    public static String pipelineNames(Player p) {
+        try { Channel ch = channel(p); return ch == null ? "(no channel)" : String.valueOf(ch.pipeline().names()); }
+        catch (Throwable t) { return "(" + t + ")"; }
+    }
+
     public static void uninstall(Player p) {
         try { Channel ch = channel(p); if (ch != null && ch.pipeline().get(NAME) != null) ch.pipeline().remove(NAME); } catch (Throwable ignored) { }
     }
@@ -79,23 +88,50 @@ public final class PushFilter extends ChannelDuplexHandler {
         throw new NoSuchFieldException(typeName + " in " + o.getClass().getName());
     }
 
+    /** Debug aid: every distinct outbound message class seen, logged once (set from the plugin when logging.debug is on). */
+    public static volatile java.util.function.Consumer<String> probe;
+    private static final java.util.Set<String> SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    static String BUNDLE = "net.minecraft.network.protocol.game.ClientboundBundlePacket";
+
     @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
         String type = msg.getClass().getName();
-        if (type.equals(PUSH)) {
-            UUID id = (UUID) call(msg, "id");
-            String url = String.valueOf(call(msg, "url"));
-            if (!id.equals(ownId) && !allow.test(new String[]{id.toString(), url})) {
-                onSuppressed.accept(id, url);
-                promise.setSuccess();   // the sender thinks it went out
-                return;
+        java.util.function.Consumer<String> pr = probe;
+        if (pr != null && SEEN.add(type)) pr.accept("outbound " + type);
+        if (type.equals(BUNDLE)) {
+            // Paper's Player#sendResourcePacks sends the pack packets INSIDE a bundle (sendBundle); the unbundler that splits it
+            // sits behind this handler, so the bundle has to be opened here and only the other plugins' pack packets dropped
+            Object inner = msg.getClass().getMethod("subPackets").invoke(msg);
+            java.util.List<Object> kept = new java.util.ArrayList<>();
+            boolean changed = false;
+            for (Object sub : (Iterable<?>) inner) {
+                if (drop(sub)) changed = true; else kept.add(sub);
             }
-        } else if (type.equals(POP)) {
-            Object id = call(msg, "id");
-            UUID popped = id instanceof Optional<?> o ? (UUID) o.orElse(null) : (UUID) id;
-            // "remove every pack" would take the combined pack with it; removing another plugin's pack id is moot
-            if (popped == null || !popped.equals(ownId)) { promise.setSuccess(); return; }
+            if (changed) {
+                if (kept.isEmpty()) { promise.setSuccess(); return; }
+                msg = msg.getClass().getConstructor(Iterable.class).newInstance(kept);
+            }
+        } else if (drop(msg)) {
+            promise.setSuccess();   // the sender thinks it went out
+            return;
         }
         super.write(ctx, msg, promise);
+    }
+
+    /** Should this packet be held back? Counts and reports every push it drops. */
+    private boolean drop(Object packet) throws Exception {
+        String type = packet.getClass().getName();
+        if (type.equals(PUSH)) {
+            UUID id = (UUID) call(packet, "id");
+            String url = String.valueOf(call(packet, "url"));
+            if (!id.equals(ownId) && !allow.test(new String[]{id.toString(), url})) { onSuppressed.accept(id, url); return true; }
+        } else if (type.equals(POP)) {
+            Object id = call(packet, "id");
+            UUID popped = id instanceof Optional<?> o ? (UUID) o.orElse(null) : (UUID) id;
+            // "remove every pack" would take the combined pack with it; removing another plugin's pack id is moot
+            if (popped == null || !popped.equals(ownId)) return true;
+        }
+        return false;
     }
 
     private static Object call(Object o, String method) throws Exception {

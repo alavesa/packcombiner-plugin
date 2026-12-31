@@ -215,9 +215,10 @@ class MergeTest {
         var r2 = merger().merge(List.of(s2, s1));
         assertEquals(r1.sha1(), r2.sha1());
         var mc = JsonParser.parseString(text(r1, "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
-        assertEquals("[97,1]", mc.get("min_format").toString());
-        assertEquals("[97,1]", mc.get("max_format").toString());
-        assertFalse(mc.has("pack_format"), "no legacy pack_format unless asked for");
+        // the form every client-verified plugin pack uses: pack_format + integer min/max_format
+        assertEquals(97, mc.get("pack_format").getAsInt());
+        assertEquals(97, mc.get("min_format").getAsInt());
+        assertEquals(97, mc.get("max_format").getAsInt());
         assertFalse(mc.has("supported_formats"));
     }
 
@@ -268,5 +269,25 @@ class MergeTest {
         var s = PackSource.read("e", 1, zip(dir, "e.zip", Map.of("pack.mcmeta", "{}")), 97, w -> { });
         assertEquals(1, s.files().size());
         assertEquals(new ArrayList<>(List.of("pack.mcmeta")), new ArrayList<>(s.files().keySet()));
+    }
+
+    @Test void arrayFormatIsAnOptIn() throws Exception {
+        var rules = fi.alavesa.packcombiner.merge.MergeRules.defaults();
+        var arrays = new fi.alavesa.packcombiner.merge.MergeRules(rules.description(), 97, 1, 0, rules.shaderPolicy(), rules.shaderPins(), rules.soundsPolicy(), rules.onInvalidJson(), rules.excludeGlobs(), rules.maxSizeBytes(), rules.storedExtensions());
+        var r = new PackMerger(arrays).merge(List.of(src("a", 1, Map.of("assets/x/lang/en_us.json", "{}"))));
+        var mc = JsonParser.parseString(text(r, "pack.mcmeta")).getAsJsonObject().getAsJsonObject("pack");
+        assertEquals("[97,1]", mc.get("min_format").toString());
+        assertEquals("[97,1]", mc.get("max_format").toString());
+        assertFalse(mc.has("pack_format"));
+    }
+
+    @Test void twoPacksOverridingOneVanillaPostEffectGetALoudWarning() throws Exception {
+        String path = "assets/minecraft/post_effect/invert.json";
+        var r = merger().merge(List.of(src("a", 1, Map.of(path, "{\"targets\":{},\"passes\":[]}")), src("b", 2, Map.of(path, "{\"targets\":{},\"passes\":[{}]}"))));
+        assertTrue(r.warnings().stream().anyMatch(w -> w.startsWith("[POST-EFFECT CONFLICT]")), r.warnings().toString());
+        assertEquals(1, r.conflicts());
+        // namespaced post effects of different plugins never clash
+        var ok = merger().merge(List.of(src("a", 1, Map.of("assets/firearms/post_effect/flash_1.json", "{}")), src("b", 2, Map.of("assets/cctv/post_effect/thermal.json", "{}"))));
+        assertEquals(0, ok.conflicts());
     }
 }

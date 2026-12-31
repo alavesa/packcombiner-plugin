@@ -171,6 +171,12 @@ public final class PackMerger {
                     String msg = "[SHADER CONFLICT] " + path + ": " + detail + (kind.equals("shader") && rules.shaderPolicy() == MergeRules.ShaderPolicy.BLOCK_MERGE ? " (no NAME BEGIN/END blocks to merge)" : "");
                     entries.add(new Entry("SHADER_CONFLICT", path, msg, from));
                     warnings.add(msg);
+                } else if (path.contains("/post_effect/") || path.contains("/shaders/post/")) {
+                    // post effects are namespaced per plugin (cctv:, firearms:, ...) so two packs only clash on a VANILLA one; the
+                    // chain of passes of two packs cannot be rewired safely, so the higher priority pack's effect wins, loudly
+                    String msg = "[POST-EFFECT CONFLICT] " + path + ": " + detail;
+                    entries.add(new Entry("CONFLICT", path, msg, from));
+                    warnings.add(msg);
                 } else entries.add(new Entry("CONFLICT", path, detail, from));
             }
         }
@@ -259,16 +265,25 @@ public final class PackMerger {
         return merged == null ? null : merged.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** pack.mcmeta for the target format: min_format and max_format as [major, minor]; pack_format only when asked for. */
+    /**
+     * pack.mcmeta for the target format. Default (legacy-pack-format > 0): the form every client-verified plugin pack uses,
+     * pack_format plus integer min_format/max_format. legacy-pack-format 0: min_format/max_format as [major, minor] arrays
+     * (also loads on a 26.3 client, verified on a real one), no pack_format.
+     */
     String mcmeta(List<PackSource> ordered) {
         JsonObject root = new JsonObject(), pack = new JsonObject();
         pack.addProperty("description", rules.description());
-        if (rules.legacyPackFormat() > 0) pack.addProperty("pack_format", rules.legacyPackFormat());
-        for (String k : new String[]{"min_format", "max_format"}) {
-            JsonArray f = new JsonArray();
-            f.add(rules.formatMajor());
-            f.add(rules.formatMinor());
-            pack.add(k, f);
+        if (rules.legacyPackFormat() > 0) {
+            pack.addProperty("pack_format", rules.legacyPackFormat());
+            pack.addProperty("min_format", rules.formatMajor());
+            pack.addProperty("max_format", rules.formatMajor());
+        } else {
+            for (String k : new String[]{"min_format", "max_format"}) {
+                JsonArray f = new JsonArray();
+                f.add(rules.formatMajor());
+                f.add(rules.formatMinor());
+                pack.add(k, f);
+            }
         }
         root.add("pack", pack);
         JsonObject language = new JsonObject();

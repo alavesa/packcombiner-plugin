@@ -68,8 +68,10 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
     @Override public void onEnable() {
         cfg = new PcConfig(this);
         for (String problem : cfg.load()) getLogger().warning(problem);
+        for (String w : hostWarnings()) getLogger().warning(w);
         sources = new SourceRegistry(this, cfg);
         try { store = new BuildStore(cfg.dir("build").toPath()); } catch (IOException e) { getLogger().severe("cannot use build/: " + e); getServer().getPluginManager().disablePlugin(this); return; }
+        if (config().debug()) PushFilter.probe = m -> getLogger().info("[probe] " + m);
         String why = PushFilter.check();
         if (why != null) getLogger().warning("Other plugins' packs cannot be held back: " + why + ". Players will get them next to the combined pack.");
 
@@ -98,6 +100,19 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
     // ------------------------------------------------------------------ accessors
 
     public PcConfig config() { return cfg; }
+
+    /** Settings that make the download URL unreachable for real players: loopback / wildcard addresses in public-url or public-host. */
+    public List<String> hostWarnings() {
+        List<String> out = new ArrayList<>();
+        for (String v : new String[]{cfg.publicUrl(), cfg.publicHost()}) {
+            String t = v == null ? "" : v.toLowerCase(java.util.Locale.ROOT);
+            if (t.contains("0.0.0.0") || t.contains("127.0.0.1") || t.contains("localhost") || t.contains("[::1]"))
+                out.add("http.yml public-url/public-host is '" + v + "': that address only reaches this machine - players cannot download the pack from it. Use the server's public name or leave it empty.");
+        }
+        if (cfg.httpMode().equals("dedicated") && cfg.publicUrl().isEmpty() && cfg.publicHost().isEmpty() && Bukkit.getIp().isBlank())
+            out.add("dedicated mode with no public-host: players are sent the name they typed to connect, which is right for most setups; set public-host if they connect through a proxy or a different name");
+        return out;
+    }
     public SourceRegistry sources() { return sources; }
     public BuildStore store() { return store; }
     public PlayerPackDeliveryService delivery() { return delivery; }
@@ -198,9 +213,11 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
             PackMerger.Result r;
             try { r = new PackMerger(rules).mergeToFile(read, tmp); }
             catch (RuntimeException | IOException e) { Files.deleteIfExists(tmp); throw e; }
-            // the file must open as a zip and carry a pack.mcmeta before it is allowed to replace anything
-            try (var z = new java.util.zip.ZipFile(tmp.toFile())) { if (z.getEntry("pack.mcmeta") == null) throw new IOException("the built pack has no pack.mcmeta"); }
-            catch (IOException e) { Files.deleteIfExists(tmp); throw e; }
+            // read the finished file back from disk like a client would (CRCs, names, pack.mcmeta, every JSON, shader includes)
+            // before it is allowed to replace anything; the SHA-1 is computed over the bytes on disk and must equal the streamed one
+            fi.alavesa.packcombiner.merge.PackVerifier.Report vr = fi.alavesa.packcombiner.merge.PackVerifier.verify(tmp, r.sha1());
+            if (!vr.ok()) { Files.deleteIfExists(tmp); throw new IOException("the built pack failed verification: " + String.join("; ", vr.failures().stream().limit(5).toList())); }
+            for (String w : vr.warnings()) if (!warnings.contains(w)) warnings.add(w);
             warnings.addAll(r.warnings());
             BuildStore.Active a = store.promote(tmp, r.sha1(), r.sourceIds(), r.files(), cfg.keepBuilds());
             Built old = built;

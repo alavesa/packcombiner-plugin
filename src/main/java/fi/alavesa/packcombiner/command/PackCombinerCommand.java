@@ -79,6 +79,15 @@ public final class PackCombinerCommand {
             .then(Commands.argument("target", StringArgumentType.word()).suggests(players(true)).executes(this::send)));
         root.then(Commands.literal("apply").requires(s -> s.getSender().hasPermission("packcombiner.apply")).executes(this::apply));
         root.then(Commands.literal("doctor").requires(admin()).executes(this::doctor));
+        root.then(Commands.literal("verify").requires(admin()).executes(this::verify));
+        // self-test of the push filter: pushes a throwaway pack id to the player; with the filter working it must be held back
+        root.then(Commands.literal("selftest-push").requires(admin()).then(Commands.argument("player", com.mojang.brigadier.arguments.StringArgumentType.word()).executes(c -> {
+            org.bukkit.entity.Player p = Bukkit.getPlayerExact(com.mojang.brigadier.arguments.StringArgumentType.getString(c, "player"));
+            if (p == null) { c.getSource().getSender().sendMessage("No such player."); return 0; }
+            java.util.UUID id = java.util.UUID.nameUUIDFromBytes("packcombiner:selftest".getBytes());
+            p.sendResourcePacks(net.kyori.adventure.resource.ResourcePackRequest.resourcePackRequest().packs(net.kyori.adventure.resource.ResourcePackInfo.resourcePackInfo(id, java.net.URI.create("http://127.0.0.1:1/selftest.zip"), "0000000000000000000000000000000000000000")).replace(false).build());
+            c.getSource().getSender().sendMessage("Pushed a throwaway pack " + id + "; with the filter working it is held back (see logging.debug).");
+            return 1; })));
         return root;
     }
 
@@ -219,6 +228,56 @@ public final class PackCombinerCommand {
         return 1;
     }
 
+    // ------------------------------------------------------------------ verify
+
+    /** /packcombiner verify: the active zip read back from disk + a real HTTP GET/HEAD of the URL players are given, PASS/FAIL. */
+    private int verify(CommandContext<CommandSourceStack> c) {
+        CommandSender s = c.getSource().getSender();
+        var b = plugin.built();
+        if (b == null) { fail(s, "no combined pack built yet"); return 0; }
+        raw(s, "Verifying " + b.file().getName() + " ...", NamedTextColor.GOLD);
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            List<String> lines = new ArrayList<>();   // "P|text", "W|text", "F|text"
+            var r = fi.alavesa.packcombiner.merge.PackVerifier.verify(b.file().toPath(), b.sha1());
+            r.passes().forEach(x -> lines.add("P|" + x));
+            r.warnings().forEach(x -> lines.add("W|" + x));
+            r.failures().forEach(x -> lines.add("F|" + x));
+            lines.add("P|size " + r.size() + " bytes, " + r.entries() + " entries");
+            // the same URL path a client uses, from this machine
+            String mode = plugin.config().httpMode();
+            String sha = b.sha1();
+            String base = mode.equals("dedicated") ? "http://127.0.0.1:" + plugin.config().httpPort() + "/pack/" : "http://127.0.0.1:" + Bukkit.getPort() + "/packcombiner/";
+            if (mode.equals("url")) lines.add("W|delivery is 'url': the file is served by you; the checks above cover the zip itself");
+            else {
+                try {
+                    java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+                    var head = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + sha + ".zip")).method("HEAD", java.net.http.HttpRequest.BodyPublishers.noBody()).timeout(java.time.Duration.ofSeconds(10)).build(), java.net.http.HttpResponse.BodyHandlers.discarding());
+                    long cl = head.headers().firstValueAsLong("content-length").orElse(-1);
+                    lines.add((head.statusCode() == 200 && cl == r.size() ? "P|" : "F|") + "HEAD " + base + sha.substring(0, 8) + "...: HTTP " + head.statusCode() + ", Content-Length " + cl + " (file " + r.size() + ")");
+                    var get = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + sha + ".zip")).timeout(java.time.Duration.ofSeconds(60)).build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+                    String got = java.util.HexFormat.of().formatHex(md.digest(get.body()));
+                    lines.add((get.statusCode() == 200 && got.equals(sha) ? "P|" : "F|") + "GET: HTTP " + get.statusCode() + ", " + get.body().length + " bytes, SHA-1 of the download " + (got.equals(sha) ? "equals the advertised hash" : got + " != " + sha));
+                    var stale = hc.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "0000000000000000000000000000000000000000.zip")).timeout(java.time.Duration.ofSeconds(10)).build(), java.net.http.HttpResponse.BodyHandlers.discarding());
+                    lines.add((stale.statusCode() == 404 ? "P|" : "W|") + "a stale hash answers HTTP " + stale.statusCode() + (stale.statusCode() == 404 ? "" : " (expected 404)"));
+                } catch (Exception ex) { lines.add("F|HTTP self-test failed: " + ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
+            }
+            for (String w : plugin.hostWarnings()) lines.add("W|" + w);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                int failed = 0;
+                for (String l : lines) {
+                    String t = l.substring(2);
+                    switch (l.charAt(0)) { case 'P' -> ok(s, t); case 'W' -> warn(s, t); default -> { fail(s, t); failed++; } }
+                }
+                int online = Bukkit.getOnlinePlayers().size(), held = 0;
+                for (org.bukkit.entity.Player p : Bukkit.getOnlinePlayers()) if (fi.alavesa.packcombiner.delivery.PushFilter.pipelineNames(p).contains("packcombiner_push_filter")) held++;
+                if (online > 0) { if (held == online || !plugin.config().suppressOthers()) ok(s, "push filter installed for " + held + "/" + online + " online player(s)"); else warn(s, "push filter installed for only " + held + "/" + online + " online player(s)"); }
+                raw(s, failed == 0 ? "VERIFY: PASS" : "VERIFY: FAIL (" + failed + " problem(s))", failed == 0 ? NamedTextColor.GREEN : NamedTextColor.RED);
+            });
+        });
+        return 1;
+    }
+
     // ------------------------------------------------------------------ doctor
 
     private int doctor(CommandContext<CommandSourceStack> c) {
@@ -250,8 +309,8 @@ public final class PackCombinerCommand {
             else {
                 var pack = com.google.gson.JsonParser.parseString(new String(z.getInputStream(e).readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject().getAsJsonObject("pack");
                 String min = String.valueOf(pack.get("min_format")), max = String.valueOf(pack.get("max_format"));
-                if (min.equals("[97,1]") && max.equals("[97,1]") && !pack.has("supported_formats")) ok(s, "pack.mcmeta declares format 97.1 (min_format " + min + ", max_format " + max + ")");
-                else warn(s, "pack.mcmeta declares min_format " + min + " max_format " + max + (pack.has("supported_formats") ? " + supported_formats" : "") + " - not exactly 26.3's [97,1]");
+                if (((min.equals("[97,1]") && max.equals("[97,1]")) || (min.equals("97") && max.equals("97") && pack.has("pack_format"))) && !pack.has("supported_formats")) ok(s, "pack.mcmeta declares format 97.1 (min_format " + min + ", max_format " + max + ")");
+                else warn(s, "pack.mcmeta declares min_format " + min + " max_format " + max + (pack.has("supported_formats") ? " + supported_formats" : "") + " - not the 26.3 form (97 / [97,1])");
             }
             long shaders = z.stream().filter(x -> x.getName().equals("assets/minecraft/shaders/core/text.vsh")).count();
             if (shaders > 0) {
