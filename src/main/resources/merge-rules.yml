@@ -11,6 +11,28 @@ shader-policy: BLOCK_MERGE
 shader-pins: {}
 #  assets/minecraft/shaders/core/item.vsh: firearms
 
+# Shader files of the same path that cannot be merged (no NAME BEGIN/END blocks) and differ, e.g. two third-party packs that both
+# replace entity.fsh or position_tex_color.fsh. The report lists every one in a loud "unmergeable shader conflicts" section.
+#   PRIORITY      (default) - the higher-priority pack's copy wins, the other's is ignored
+#   ABORT_SOURCE  - the losing pack(s) are left out of the build entirely (their other files too)
+#   ABORT_BUILD   - the build fails and the last good pack stays served
+on-unmergeable-shader: PRIORITY
+
+# Static check of the merged core shaders: every #include <ns:file> must exist and every function a plugin's hook block calls must be
+# declared (with the same number of parameters) in the shader or an include. A hook whose include drifted from its call site would not
+# compile, and a core shader that does not compile makes the client drop EVERY server pack.
+#   WARN (default)  - listed as [SHADER CHECK] in the report and the console
+#   ABORT_BUILD     - the build fails and the last good pack stays served
+shader-check: WARN
+
+# Namespace ownership (default ON). A source whose id equals a namespace (or starts with "<namespace>-") OWNS assets/<namespace>/:
+# files of that namespace in OTHER packs are ignored, reported once per pack as a count. This removes copies (RP Engine carries a
+# copy of Firearms' pack; five plugins carry copies of CCTV's shader include, which differ by version) instead of merging them file by file.
+namespace-ownership: true
+# Extra owners when the source id differs from the namespace:  namespace: source-id
+namespace-owners: {}
+#  rpengine_items: rpengine
+
 # sounds.json events that two packs both define:
 #   APPEND_SOUNDS_ARRAY    - the sound lists are joined (replace:true stays when either has it)
 #   HIGHEST_PRIORITY_WINS  - the higher-priority pack's event is kept whole

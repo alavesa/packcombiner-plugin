@@ -20,6 +20,12 @@ sources: {}
 # Overrides of everything else, by source id (set by /packcombiner priority <id> <n>).
 priorities: {}
 
+# Files of one source that must not reach the combined pack, by source id ("**" any folders, "*" within a folder). For third-party packs
+# that carry things you do not want, e.g. a shader that clashes with another pack:
+exclude-files: {}
+#  gameui:
+#    - "assets/minecraft/shaders/core/entity.*"
+
 # Source ids switched off (set by /packcombiner disable <id>).
 disabled: []
 

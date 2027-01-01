@@ -37,7 +37,7 @@ public final class PackIntegrityValidator {
         try {
             JsonReader r = new JsonReader(new StringReader(PackSource.text(data)));
             r.setLenient(true);
-            JsonParser.parseReader(r);
+            r.skipValue();   // streaming: validates the syntax without building the object tree
             if (r.peek() != JsonToken.END_DOCUMENT) return new JsonProblem(path, 0, 0, "extra content after the JSON value");
             return null;
         } catch (Exception e) {
@@ -54,28 +54,42 @@ public final class PackIntegrityValidator {
      * @return the sources to merge: files with bad JSON removed (QUARANTINE_FILE) or the whole source dropped (SKIP_SOURCE)
      */
     static List<PackSource> checkSources(List<PackSource> sources, MergeRules rules, List<PackMerger.Entry> entries, Consumer<String> warn) {
+        return checkSources(sources, rules, entries, warn, null, 1);
+    }
+
+    static List<PackSource> checkSources(List<PackSource> sources, MergeRules rules, List<PackMerger.Entry> entries, Consumer<String> warn,
+                                         fi.alavesa.packcombiner.build.BuildProgress progress, int workers) {
         List<PackSource> out = new ArrayList<>();
-        for (PackSource s : sources) {
-            List<JsonProblem> bad = new ArrayList<>();
-            for (Map.Entry<String, byte[]> f : s.files().entrySet()) {
-                if (!isJsonFile(f.getKey())) continue;
-                JsonProblem p = checkJson(f.getKey(), f.getValue());
-                if (p != null) bad.add(p);
+        java.util.concurrent.ForkJoinPool pool = new java.util.concurrent.ForkJoinPool(Math.max(1, workers));
+        try {
+            for (PackSource s : sources) {
+                List<Map.Entry<String, byte[]>> jsons = new ArrayList<>();
+                for (Map.Entry<String, byte[]> f : s.files().entrySet()) if (isJsonFile(f.getKey())) jsons.add(f);
+                java.util.concurrent.ConcurrentLinkedQueue<JsonProblem> found = new java.util.concurrent.ConcurrentLinkedQueue<>();
+                try {
+                    pool.submit(() -> jsons.parallelStream().forEach(f -> {
+                        JsonProblem p = checkJson(f.getKey(), f.getValue());
+                        if (p != null) found.add(p);
+                    })).get();
+                } catch (Exception e) { throw new IllegalStateException("json check failed: " + e, e); }
+                if (progress != null) progress.tick(s.files().size());
+                List<JsonProblem> bad = new ArrayList<>(found);
+                bad.sort(java.util.Comparator.comparing(JsonProblem::path));
+                if (bad.isEmpty()) { out.add(s); continue; }
+                if (rules.onInvalidJson() == MergeRules.InvalidJson.SKIP_SOURCE) {
+                    for (JsonProblem p : bad) entries.add(new PackMerger.Entry("INVALID_JSON", p.path(), s.id() + ": " + p.describe(), List.of(s.id())));
+                    warn.accept(s.id() + ": source skipped, " + bad.size() + " file(s) with invalid JSON (first: " + bad.get(0).describe() + ")");
+                    continue;
+                }
+                Map<String, byte[]> kept = new TreeMap<>(s.files());
+                for (JsonProblem p : bad) {
+                    kept.remove(p.path());
+                    entries.add(new PackMerger.Entry("QUARANTINED", p.path(), s.id() + ": " + p.describe(), List.of(s.id())));
+                    warn.accept(s.id() + ": quarantined " + p.describe());
+                }
+                out.add(new PackSource(s.id(), s.priority(), kept, s.rawBytes(), s.skipped()));
             }
-            if (bad.isEmpty()) { out.add(s); continue; }
-            if (rules.onInvalidJson() == MergeRules.InvalidJson.SKIP_SOURCE) {
-                for (JsonProblem p : bad) entries.add(new PackMerger.Entry("INVALID_JSON", p.path(), s.id() + ": " + p.describe(), List.of(s.id())));
-                warn.accept(s.id() + ": source skipped, " + bad.size() + " file(s) with invalid JSON (first: " + bad.get(0).describe() + ")");
-                continue;
-            }
-            Map<String, byte[]> kept = new TreeMap<>(s.files());
-            for (JsonProblem p : bad) {
-                kept.remove(p.path());
-                entries.add(new PackMerger.Entry("QUARANTINED", p.path(), s.id() + ": " + p.describe(), List.of(s.id())));
-                warn.accept(s.id() + ": quarantined " + p.describe());
-            }
-            out.add(new PackSource(s.id(), s.priority(), kept));
-        }
+        } finally { pool.shutdown(); }
         return out;
     }
 
@@ -83,19 +97,28 @@ public final class PackIntegrityValidator {
 
     /** Missing files the merged pack refers to, as "path: what is missing". Vanilla (minecraft:) targets are not in the pack and are not checked. */
     static List<String> dangling(Map<String, byte[]> files) {
-        List<String> out = new ArrayList<>();
-        for (Map.Entry<String, byte[]> e : files.entrySet()) {
+        List<Map.Entry<String, byte[]>> jsons = new ArrayList<>();
+        for (Map.Entry<String, byte[]> e : files.entrySet()) if (e.getKey().startsWith("assets/") && e.getKey().endsWith(".json")) jsons.add(e);
+        java.util.concurrent.ConcurrentLinkedQueue<String> found = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        jsons.parallelStream().forEach(e -> {
             String path = e.getKey();
-            if (!path.startsWith("assets/") || !path.endsWith(".json")) continue;
             String[] parts = path.split("/", 3);
-            if (parts.length < 3) continue;
+            if (parts.length < 3) return;
             String rest = parts[2];
+            boolean relevant = rest.startsWith("font/") || rest.startsWith("items/") || rest.startsWith("post_effect/") || rest.startsWith("models/") || rest.equals("sounds.json");
+            if (!relevant) return;
             JsonElement root;
-            try { root = JsonParser.parseString(PackSource.text(e.getValue())); } catch (RuntimeException ex) { continue; }
-            if (rest.startsWith("font/") && root.isJsonObject()) fontRefs(path, root.getAsJsonObject(), files, out);
-            else if (rest.startsWith("items/") && root.isJsonObject()) itemRefs(path, root, files, out);
-            else if (rest.startsWith("post_effect/") && root.isJsonObject()) postRefs(path, root.getAsJsonObject(), files, out);
-        }
+            try { root = JsonParser.parseString(PackSource.text(e.getValue())); } catch (RuntimeException ex) { return; }
+            List<String> local = new ArrayList<>();
+            if (rest.startsWith("font/") && root.isJsonObject()) fontRefs(path, root.getAsJsonObject(), files, local);
+            else if (rest.startsWith("items/") && root.isJsonObject()) itemRefs(path, root, files, local);
+            else if (rest.startsWith("post_effect/") && root.isJsonObject()) postRefs(path, root.getAsJsonObject(), files, local);
+            else if (rest.startsWith("models/") && root.isJsonObject()) modelRefs(path, root.getAsJsonObject(), files, local);
+            else if (rest.equals("sounds.json") && root.isJsonObject()) soundRefs(path, parts[1], root.getAsJsonObject(), files, local);
+            found.addAll(local);
+        });
+        List<String> out = new ArrayList<>(found);
+        java.util.Collections.sort(out);
         return out;
     }
 
@@ -122,6 +145,27 @@ public final class PackIntegrityValidator {
         if (type.equals("minecraft:model") || type.equals("model")) need(path, JsonMerge.str(o, "model"), "models/", ".json", files, out);
         else if (type.equals("minecraft:special") || type.equals("special")) need(path, JsonMerge.str(o, "base"), "models/", ".json", files, out);
         for (var e : o.entrySet()) if (e.getValue().isJsonObject() || e.getValue().isJsonArray()) itemRefs(path, e.getValue(), files, out);
+    }
+
+    /** A custom-namespace model's parent and textures (values starting with # are model-local variables). */
+    private static void modelRefs(String path, JsonObject model, Map<String, byte[]> files, List<String> out) {
+        need(path, JsonMerge.str(model, "parent"), "models/", ".json", files, out);
+        if (model.has("textures") && model.get("textures").isJsonObject())
+            for (var t : model.getAsJsonObject("textures").entrySet()) if (t.getValue().isJsonPrimitive() && !t.getValue().getAsString().startsWith("#")) need(path, t.getValue().getAsString(), "textures/", ".png", files, out);
+    }
+
+    /** Every sound file named in a custom namespace's sounds.json (names without a namespace belong to the file's own). */
+    private static void soundRefs(String path, String ns, JsonObject sounds, Map<String, byte[]> files, List<String> out) {
+        if (ns.equals("minecraft")) return;
+        for (var ev : sounds.entrySet()) {
+            if (!ev.getValue().isJsonObject() || !ev.getValue().getAsJsonObject().has("sounds") || !ev.getValue().getAsJsonObject().get("sounds").isJsonArray()) continue;
+            for (JsonElement s : ev.getValue().getAsJsonObject().getAsJsonArray("sounds")) {
+                String name = s.isJsonPrimitive() ? s.getAsString() : s.isJsonObject() ? JsonMerge.str(s.getAsJsonObject(), "name") : "";
+                boolean event = s.isJsonObject() && "event".equals(JsonMerge.str(s.getAsJsonObject(), "type"));
+                if (name.isEmpty() || event) continue;
+                need(path, name.indexOf(':') < 0 ? ns + ":" + name : name, "sounds/", ".ogg", files, out);
+            }
+        }
     }
 
     private static void postRefs(String path, JsonObject post, Map<String, byte[]> files, List<String> out) {

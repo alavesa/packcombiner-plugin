@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.HashMap;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -31,7 +32,30 @@ import java.util.zip.ZipFile;
  * @param id       short name for logs and the report (plugin or file name)
  * @param priority HIGHER wins when two packs ship the same file and it cannot be merged (and is applied last)
  */
-public record PackSource(String id, int priority, Map<String, byte[]> files) {
+public record PackSource(String id, int priority, Map<String, byte[]> files, long rawBytes, List<String> skipped) {
+    /** A source built from memory (tests, validators): raw size = the files' size, nothing skipped. */
+    public PackSource(String id, int priority, Map<String, byte[]> files) { this(id, priority, files, -1, List.of()); }
+
+    /** Bytes the source held on disk before cleaning (what it costs the server), never negative. */
+    public long raw() {
+        if (rawBytes >= 0) return rawBytes;
+        long n = 0;
+        for (byte[] b : files.values()) n += b.length;
+        return n;
+    }
+
+    /** SHA-256 over every path and its bytes in sorted order: two sources with the same hash ship identical content. */
+    public String contentHash() {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            for (String k : new java.util.TreeSet<>(files.keySet())) { md.update(k.getBytes(StandardCharsets.UTF_8)); md.update((byte) 0); md.update(files.get(k)); }
+            return java.util.HexFormat.of().formatHex(md.digest());
+        } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+
+    /** Archives and editor/backup files that were left out, as "path (size)": pure bloat inside a pack. */
+    static final java.util.Set<String> BLOAT_EXT = java.util.Set.of("zip", "jar", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "bak", "old", "orig", "tmp", "swp", "blend", "blend1", "xcf", "aseprite", "ase", "afdesign", "ai", "pdn", "sai");
+
     /** Zip bomb guards: one entry, and the whole pack. */
     static final long MAX_ENTRY = 256L << 20, MAX_TOTAL = 1024L << 20;
 
@@ -42,45 +66,95 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
     /** {@code targetMajor.targetMinor} is the pack format the combined pack declares (26.3 = 97.1). */
     public static PackSource read(String id, int priority, File zipOrDir, int targetMajor, int targetMinor, Consumer<String> warn) throws IOException {
         int targetFormat = targetMajor;
-        Map<String, byte[]> raw = new TreeMap<>();
-        if (zipOrDir.isDirectory()) readDir(zipOrDir.toPath(), raw, id, warn);
-        else readZip(zipOrDir, raw, id, warn);
-        return new PackSource(id, priority, flatten(id, raw, targetMajor, targetMinor, warn));
+        Map<String, byte[]> raw = new HashMap<>(1 << 14);
+        Read ctx = new Read(id, warn);
+        if (zipOrDir.isDirectory()) readDir(zipOrDir.toPath(), raw, ctx);
+        else readZip(zipOrDir, raw, ctx);
+        return new PackSource(id, priority, flatten(id, raw, targetMajor, targetMinor, warn), ctx.rawBytes, List.copyOf(ctx.skipped));
     }
 
     // ------------------------------------------------------------------ reading
 
-    private static void readZip(File zip, Map<String, byte[]> out, String id, Consumer<String> warn) throws IOException {
-        long total = 0;
+    /** State of one read: the case-insensitive name index (O(1) per file, it used to rescan every key), sizes, skipped bloat. */
+    private static final class Read {
+        final String id;
+        final Consumer<String> warn;
+        final Map<String, String> lower = new HashMap<>(1 << 14);
+        final List<String> skipped = new ArrayList<>();
+        long rawBytes;
+        Read(String id, Consumer<String> warn) { this.id = id; this.warn = warn; }
+    }
+
+    private static boolean bloat(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 && BLOAT_EXT.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT));
+    }
+
+    private static void readZip(File zip, Map<String, byte[]> out, Read ctx) throws IOException {
+        String id = ctx.id;
+        Consumer<String> warn = ctx.warn;
         try (ZipFile z = new ZipFile(zip)) {
+            // decide what to read (cheap, sequential), inflate the chosen entries in parallel (ZipFile serves different entries concurrently)
+            List<ZipEntry> wanted = new ArrayList<>();
+            List<String> names = new ArrayList<>();
             for (ZipEntry e : Collections.list(z.entries())) {
                 if (e.isDirectory()) continue;
                 String name = cleanName(e.getName());
                 if (name == null) { if (!junk(e.getName())) warn.accept(id + ": skipped unsafe entry '" + e.getName() + "'"); continue; }
+                if (bloat(name)) { ctx.skipped.add(name + " (" + Math.max(0, e.getSize()) / 1024 + " KB)"); continue; }
                 if (e.getSize() > MAX_ENTRY) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
-                byte[] data;
-                try (InputStream in = z.getInputStream(e)) { data = readLimited(in); }
-                if (data == null) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
-                total += data.length;
+                wanted.add(e);
+                names.add(name);
+            }
+            byte[][] data = new byte[wanted.size()][];
+            try {
+                java.util.stream.IntStream.range(0, wanted.size()).parallel().forEach(i -> {
+                    try (InputStream in = z.getInputStream(wanted.get(i))) { data[i] = readLimited(in); }
+                    catch (IOException ex) { throw new java.io.UncheckedIOException(ex); }
+                });
+            } catch (java.io.UncheckedIOException ex) { throw ex.getCause(); }
+            long total = 0;
+            for (int i = 0; i < data.length; i++) {
+                if (data[i] == null) { warn.accept(id + ": skipped '" + names.get(i) + "' (over 256 MB)"); continue; }
+                total += data[i].length;
+                ctx.rawBytes += data[i].length;
                 if (total > MAX_TOTAL) throw new IOException(id + ": pack is over 1 GB uncompressed");
-                put(out, name, data, id, warn);
+                put(out, names.get(i), data[i], ctx);
+                data[i] = null;   // the map holds it now
             }
         }
     }
 
-    private static void readDir(Path root, Map<String, byte[]> out, String id, Consumer<String> warn) throws IOException {
-        long total = 0;
+    private static void readDir(Path root, Map<String, byte[]> out, Read ctx) throws IOException {
+        String id = ctx.id;
+        Consumer<String> warn = ctx.warn;
         List<Path> all;
         try (Stream<Path> s = Files.walk(root)) { all = s.filter(Files::isRegularFile).sorted().toList(); }
+        List<Path> wanted = new ArrayList<>();
+        List<String> names = new ArrayList<>();
         for (Path p : all) {
             String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
             String name = cleanName(rel);
             if (name == null) continue;
+            if (bloat(name)) { ctx.skipped.add(name + " (" + Files.size(p) / 1024 + " KB)"); continue; }
             if (Files.size(p) > MAX_ENTRY) { warn.accept(id + ": skipped '" + name + "' (over 256 MB)"); continue; }
-            byte[] data = Files.readAllBytes(p);
-            total += data.length;
+            wanted.add(p);
+            names.add(name);
+        }
+        byte[][] data = new byte[wanted.size()][];
+        try {
+            java.util.stream.IntStream.range(0, wanted.size()).parallel().forEach(i -> {
+                try { data[i] = Files.readAllBytes(wanted.get(i)); }
+                catch (IOException ex) { throw new java.io.UncheckedIOException(ex); }
+            });
+        } catch (java.io.UncheckedIOException ex) { throw ex.getCause(); }
+        long total = 0;
+        for (int i = 0; i < data.length; i++) {
+            total += data[i].length;
+            ctx.rawBytes += data[i].length;
             if (total > MAX_TOTAL) throw new IOException(id + ": pack is over 1 GB uncompressed");
-            put(out, name, data, id, warn);
+            put(out, names.get(i), data[i], ctx);
+            data[i] = null;
         }
     }
 
@@ -92,10 +166,10 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
         return buf.toByteArray();
     }
 
-    private static void put(Map<String, byte[]> out, String name, byte[] data, String id, Consumer<String> warn) {
+    private static void put(Map<String, byte[]> out, String name, byte[] data, Read ctx) {
         // a macOS-made zip can hold Foo.png and foo.png: both are one file on Windows/macOS but two on Linux
-        String lower = name.toLowerCase(Locale.ROOT);
-        for (String k : out.keySet()) if (k.toLowerCase(Locale.ROOT).equals(lower) && !k.equals(name)) { warn.accept(id + ": '" + name + "' and '" + k + "' differ only by case"); break; }
+        String prior = ctx.lower.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
+        if (prior != null && !prior.equals(name)) ctx.warn.accept(ctx.id + ": '" + name + "' and '" + prior + "' differ only by case");
         out.put(name, data);
     }
 
@@ -211,10 +285,22 @@ public record PackSource(String id, int priority, Map<String, byte[]> files) {
     public static String signature(File f) {
         if (f.isFile()) return f.length() + ":" + f.lastModified();
         if (!f.isDirectory()) return "missing";
+        // a folder source of 100k files would otherwise be walked by every 5 s poll: walk at most once per DIR_TTL_MS
+        long now = System.currentTimeMillis();
+        Object[] hit = DIR_SIGNATURES.get(f.getPath());
+        if (hit != null && now - (Long) hit[0] < DIR_TTL_MS) return (String) hit[1];
         long newest = 0, size = 0;
         try (Stream<Path> s = Files.walk(f.toPath())) {
-            for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator) { newest = Math.max(newest, p.toFile().lastModified()); size += p.toFile().length(); }
+            for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator) { File pf = p.toFile(); newest = Math.max(newest, pf.lastModified()); size += pf.length(); }
         } catch (IOException ignored) { }
-        return size + ":" + newest;
+        String sig = size + ":" + newest;
+        DIR_SIGNATURES.put(f.getPath(), new Object[]{now, sig});
+        return sig;
     }
+
+    private static final long DIR_TTL_MS = 30_000;
+    private static final Map<String, Object[]> DIR_SIGNATURES = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Forget cached folder signatures (after a build, so the next poll sees the truth at once). */
+    public static void forgetSignatures() { DIR_SIGNATURES.clear(); }
 }

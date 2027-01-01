@@ -4,7 +4,6 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
@@ -32,7 +31,16 @@ public final class PackHttpServer {
     /** What is served. */
     public record ActivePack(String sha1, Path file, long size, long builtAt) { }
 
-    public record Settings(String bindHost, int port, int threads, int timeoutSeconds, int maxConcurrentPerIp, int maxRequestsPerMinute, boolean trustProxyHeaders) { }
+    /**
+     * @param maxDownloadSeconds hard cap of one response (the JDK server closes a download that takes longer; 63 MB at 100 KB/s is 10 min)
+     * @param minBytesPerSecond  a client that averages less than this after 30 s is cut off so it cannot hold a worker thread for the whole cap
+     */
+    public record Settings(String bindHost, int port, int threads, int timeoutSeconds, int maxConcurrentPerIp, int maxRequestsPerMinute, boolean trustProxyHeaders,
+                           int maxDownloadSeconds, int minBytesPerSecond) {
+        public Settings(String bindHost, int port, int threads, int timeoutSeconds, int maxConcurrentPerIp, int maxRequestsPerMinute, boolean trustProxyHeaders) {
+            this(bindHost, port, threads, timeoutSeconds, maxConcurrentPerIp, maxRequestsPerMinute, trustProxyHeaders, 3600, 4096);
+        }
+    }
 
     private static final int CHUNK = 64 * 1024;
     private final Settings cfg;
@@ -48,7 +56,7 @@ public final class PackHttpServer {
     public void start() throws IOException {
         // sun.net.httpserver reads these when the server is created: a stalled or slowloris client is cut off
         System.setProperty("sun.net.httpserver.maxReqTime", String.valueOf(cfg.timeoutSeconds()));
-        System.setProperty("sun.net.httpserver.maxRspTime", String.valueOf(Math.max(cfg.timeoutSeconds(), 120)));
+        System.setProperty("sun.net.httpserver.maxRspTime", String.valueOf(Math.max(cfg.timeoutSeconds(), cfg.maxDownloadSeconds())));   // JVM-wide, read once when the JDK server class initialises
         System.setProperty("sun.net.httpserver.idleInterval", String.valueOf(cfg.timeoutSeconds()));
         pool = new ThreadPoolExecutor(cfg.threads(), cfg.threads(), 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256), r -> {
             Thread t = new Thread(r, "packcombiner-http");
@@ -123,12 +131,36 @@ public final class PackHttpServer {
             ex.getResponseHeaders().set("ETag", etag);
             ex.getResponseHeaders().set("Content-Type", "application/zip");
             ex.getResponseHeaders().set("Cache-Control", "public, max-age=31536000, immutable");
+            ex.getResponseHeaders().set("Accept-Ranges", "bytes");
             if (etag.equals(ex.getRequestHeaders().getFirst("If-None-Match"))) { ex.sendResponseHeaders(304, -1); return; }
-            if (method.equals("HEAD")) { ex.getResponseHeaders().set("Content-Length", String.valueOf(a.size())); ex.sendResponseHeaders(200, -1); return; }
-            ex.sendResponseHeaders(200, a.size());
-            try (InputStream in = Files.newInputStream(a.file()); OutputStream os = ex.getResponseBody()) {
-                byte[] buf = new byte[CHUNK];
-                for (int r; (r = in.read(buf)) > 0; ) os.write(buf, 0, r);
+            long size = a.size();
+            HttpRange.Span span = HttpRange.ifRangeMatches(ex.getRequestHeaders().getFirst("If-Range"), etag) ? HttpRange.parse(ex.getRequestHeaders().getFirst("Range"), size) : null;
+            if (span == HttpRange.UNSATISFIABLE) { ex.getResponseHeaders().set("Content-Range", "bytes */" + size); ex.sendResponseHeaders(416, -1); return; }
+            if (method.equals("HEAD")) { ex.getResponseHeaders().set("Content-Length", String.valueOf(span == null ? size : span.length())); ex.sendResponseHeaders(span == null ? 200 : 206, -1); return; }
+            long from = span == null ? 0 : span.start(), count = span == null ? size : span.length();
+            // the file is opened BEFORE any header goes out: a build that was cleaned up under us is a clean 404, never a half answer
+            java.nio.channels.FileChannel ch;
+            try { ch = java.nio.channels.FileChannel.open(a.file(), java.nio.file.StandardOpenOption.READ); }
+            catch (java.nio.file.NoSuchFileException gone) { ex.getResponseHeaders().remove("ETag"); ex.getResponseHeaders().remove("Accept-Ranges"); reply(ex, 404, "pack file is gone"); return; }
+            try (ch) {
+                if (span != null) ex.getResponseHeaders().set("Content-Range", "bytes " + span.start() + "-" + span.end() + "/" + size);
+                ex.sendResponseHeaders(span == null ? 200 : 206, count);
+                // streamed from disk in 64 KB chunks: never the whole file in memory; the channel and the response body are closed on every exit path
+                try (OutputStream os = ex.getResponseBody()) {
+                    ch.position(from);
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(CHUNK);
+                    long sent = 0, t0 = System.nanoTime();
+                    while (sent < count) {
+                        buf.clear();
+                        buf.limit((int) Math.min(CHUNK, count - sent));
+                        int r = ch.read(buf);
+                        if (r <= 0) throw new IOException("the pack file ended early (it was replaced while being served?)");
+                        os.write(buf.array(), 0, r);
+                        sent += r;
+                        long secs = (System.nanoTime() - t0) / 1_000_000_000L;
+                        if (secs >= 30 && sent / Math.max(1, secs) < cfg.minBytesPerSecond()) { rejected.incrementAndGet(); throw new IOException("client too slow (" + sent / secs + " B/s)"); }
+                    }
+                }
             }
             served.incrementAndGet();
         } catch (IOException e) {

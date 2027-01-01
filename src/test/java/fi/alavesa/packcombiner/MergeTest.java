@@ -48,7 +48,12 @@ class MergeTest {
 
     static PackSource src(String id, int prio, Map<String, String> files) {
         Map<String, byte[]> m = new LinkedHashMap<>();
-        files.forEach((k, v) -> m.put(k, v.getBytes(StandardCharsets.UTF_8)));
+        files.forEach((k, v) -> {
+            m.put(k, v.getBytes(StandardCharsets.UTF_8));
+            // a plugin's hook block includes its own file: a real pack ships it, so the test packs do too
+            var inc = java.util.regex.Pattern.compile("#include <([a-z0-9]+):hook\\.glsl>").matcher(v);
+            while (inc.find()) m.putIfAbsent("assets/" + inc.group(1) + "/shaders/include/hook.glsl", ("void " + inc.group(1) + "_call() {}\n").getBytes(StandardCharsets.UTF_8));
+        });
         return new PackSource(id, prio, m);
     }
 
@@ -174,17 +179,17 @@ class MergeTest {
             src("a", 2, Map.of("assets/minecraft/lang/en_us.json", "{\"a\":\"1\",\"k\":\"A\"}",
                 "assets/minecraft/font/default.json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\"x\":1}}]}",
                 "assets/minecraft/atlases/blocks.json", "{\"sources\":[{\"type\":\"directory\",\"source\":\"a\",\"prefix\":\"a/\"}]}",
-                "assets/a/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\"]}}")),
+                "assets/zz/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\"]}}")),
             src("b", 1, Map.of("assets/minecraft/lang/en_us.json", "{\"b\":\"2\",\"k\":\"B\"}",
                 "assets/minecraft/font/default.json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\"x\":1}},{\"type\":\"bitmap\",\"file\":\"b:f.png\",\"chars\":[\"x\"]}]}",
                 "assets/minecraft/atlases/blocks.json", "{\"sources\":[{\"type\":\"directory\",\"source\":\"b\",\"prefix\":\"b/\"}]}",
-                "assets/a/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\",\"a:two\"],\"replace\":true},\"other\":{\"sounds\":[\"b:z\"]}}"))));
+                "assets/zz/sounds.json", "{\"shot\":{\"sounds\":[\"a:one\",\"a:two\"],\"replace\":true},\"other\":{\"sounds\":[\"b:z\"]}}"))));
         JsonObject lang = JsonParser.parseString(text(r, "assets/minecraft/lang/en_us.json")).getAsJsonObject();
         assertEquals("A", lang.get("k").getAsString());
         assertEquals("2", lang.get("b").getAsString());
         assertEquals(2, JsonParser.parseString(text(r, "assets/minecraft/font/default.json")).getAsJsonObject().getAsJsonArray("providers").size());
         assertEquals(2, JsonParser.parseString(text(r, "assets/minecraft/atlases/blocks.json")).getAsJsonObject().getAsJsonArray("sources").size());
-        JsonObject s = JsonParser.parseString(text(r, "assets/a/sounds.json")).getAsJsonObject();
+        JsonObject s = JsonParser.parseString(text(r, "assets/zz/sounds.json")).getAsJsonObject();
         assertEquals(2, s.getAsJsonObject("shot").getAsJsonArray("sounds").size());
         assertTrue(s.getAsJsonObject("shot").get("replace").getAsBoolean());
         assertTrue(s.has("other"));

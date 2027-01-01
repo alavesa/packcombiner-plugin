@@ -78,6 +78,40 @@ runs on every build before it may replace the served pack. `/packcombiner selfte
 filter holds it back. Loopback/wildcard `public-url`/`public-host` is warned about. Two packs overriding one VANILLA post effect get a
 `[POST-EFFECT CONFLICT]` warning (all plugin post effects are namespaced, so in practice they never collide).
 
+## 0.3.0 - big packs: build time, size, namespace ownership, big downloads
+
+A real server (20 source packs, 168,706 files, 66 MB) needed 16.7 minutes per build. Measured causes and what changed (numbers are from a
+synthetic set of the same shape, see the report of the 0.3.0 commit; they are not the numbers of your server):
+
+- **Quadratic source reader.** Every file read was compared against every earlier file name of the same pack (macOS case-collision check):
+  O(n^2), minutes for a 45,000-file pack. Now one hash lookup per file; zip entries and folder files are also read in parallel.
+- **Exclude globs were recompiled for every path**, the JSON syntax check and the dangling-reference audit and the post-build verifier each
+  parsed every file on one thread; a 100,000-file folder source was walked again by every 5-second change poll. All parallel/cached now.
+- **Progress:** `Build progress: <stage> done/total, N s so far` every 10 s in the console; per-stage timings are in the reports.
+
+**Namespace ownership** (merge-rules.yml `namespace-ownership`, default on): a source whose id equals a namespace (or starts with `<ns>-`) owns
+`assets/<ns>/`. Other packs' files of that namespace are ignored, reported as ONE line per pack (`rpengine: 45,500 file(s) of namespace firearms
+ignored`). This removes RP Engine's copy of Firearms' pack and makes the owner's copy of a shader include win (five plugins carry copies of
+CCTV's include that differ by version). `namespace-owners: {ns: source-id}` for other owners.
+
+**Shaders:** unmergeable clashes (no marker blocks) are listed in their own report section; `on-unmergeable-shader: PRIORITY | ABORT_SOURCE |
+ABORT_BUILD`. After merging, `shader-check` verifies every `#include <ns:file>` exists and every function a plugin's hook block calls is
+declared in the shader or an include with the same number of parameters (`[SHADER CHECK]`; `shader-check: ABORT_BUILD` fails the build).
+`sources.yml exclude-files:` removes files of one source. The report is compact: merged files are counted per folder.
+
+**optimize.yml** (every pass switchable): JSON minification; lossless PNG recompression (own encoder: palette / gray / RGB / RGBA, smallest wins,
+ancillary chunks stripped, verified pixel-identical including the RGB of transparent pixels; animated and protected textures untouched);
+dedupe of identical custom-namespace textures/sounds with every reference rewritten (only when ALL references are model textures, font files or
+sounds.json names); reachability (report-only by default: `tree-shake: PRUNE` removes unreferenced models/textures/sounds); audio audit; size
+guard for textures > 512. `reports/latest_size_report.txt|json` and `/packcombiner bloat` show raw -> merged -> optimised -> zip, per source, per type,
+top files. Archives/backups found INSIDE a source pack (a pack.zip in a pack) are left out and listed as bloat; PackCombiner never ingests its own
+build/ or reports/.
+
+**Downloads:** both servers stream from disk in 64 KB chunks (never the file in memory), support `Range` (206, resume), `HEAD`, `ETag`/304,
+`416`, open the file before the first header (a build deleted meanwhile is a clean 404), close every file handle when a client aborts, cut off
+clients that stall (same-port: 120 s without a single chunk read, 60 s for an unfinished request; dedicated: `min-bytes-per-second`, and
+`max-download-seconds` for the JDK server's response cap, which used to be 120 s and would have cut a 63 MB download on a slow line).
+
 ## Limits / not verified
 - Same-port delivery does not work behind Velocity/BungeeCord (use `dedicated` or `url`). Per-IP limits apply to the dedicated server only.
 - Packs pushed before the player joins by other plugins (configuration phase) are not intercepted; the server's own `server.properties` pack is untouched.

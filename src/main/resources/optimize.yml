@@ -1,0 +1,62 @@
+# Size optimisation of the combined pack. Every pass is lossless for what the game loads and runs after the merge, before the zip
+# is written. Switch a pass off here; "enabled: false" turns them all off (the zip is still written with the levels below).
+# /packcombiner bloat and reports/latest_size_report.txt show what each pass saved.
+enabled: true
+
+# Compact the JSON / .mcmeta files (no indentation). Same data, 40-60 % smaller for generated models.
+minify-json: true
+
+png:
+  # Lossless recompression: strip ancillary chunks (text, gamma, ICC, dpi, time), store as the smallest of 1/2/4/8-bit palette
+  # (+tRNS), grayscale, RGB or RGBA, deflate at level 9. Every pixel stays identical (verified by the tests), including the RGB of
+  # fully transparent pixels. 16-bit and interlaced files are left alone.
+  enabled: true
+  # Textures with a .png.mcmeta animation next to them are left alone.
+  skip-animated: true
+  # Textures wider or taller than this are listed in the report (they cost video memory and risk a StitcherException).
+  max-texture-size: 512
+  # LOSSY, off by default: shrink flagged textures to max-texture-size by an exact integer factor (box filter).
+  downscale: false
+  # Textures with more pixels than this are not decoded at all: only their extra chunks are cut off (exact, nearly free).
+  max-pixels: 2097152
+  # Images that do not fit a palette (> 256 colours) and are larger than 128x128 are treated the same way: a full re-encode would cost
+  # seconds for a few bytes. Small ones are still tried as palette / gray / RGB / RGBA.
+  # Per-build budget for this pass in seconds (0 = none). When it runs out the remaining textures are copied unchanged and the size report says so;
+  # every finished texture is cached, so the next build continues where this one stopped.
+  time-budget-seconds: 60
+  # Results are cached in build/opt-cache/<sha256 of the input>-<settings>.png: a texture that did not change is never decoded again, so a rebuild is fast.
+  cache: true
+
+# Files no pass may change, byte for byte: textures a shader reads by exact pixel value (markers), plus anything you list.
+# "**" any folders, "*" within a folder, case-insensitive.
+protected:
+  - "assets/*/textures/**/*marker*"
+  - "assets/*/textures/**/*dye*tint*"
+
+# Identical .png / .ogg files of CUSTOM namespaces (never assets/minecraft/) are stored once and every reference is rewritten.
+# A duplicate group is left alone unless ALL its references are model textures, font files or sounds.json names (places that can be
+# rewritten exactly); files nothing mentions are never touched (they may be used by path).
+dedupe: true
+
+# Which models / textures / sounds nothing reaches (from items, fonts, sounds.json, atlases, blockstates, post effects, shaders).
+#   OFF    - do not look
+#   REPORT - (default) list them in the size report, remove nothing: a plugin can reference an item model by id from Java code
+#   PRUNE  - remove them from the pack
+tree-shake: REPORT
+
+# Audio audit: report sizes, stereo, duplicates; files larger than this (KB) are listed.
+audit: true
+ogg-warn-kb: 500
+
+zip:
+  # Deflate level for json, shaders and other text.
+  text-level: 9
+  # Deflate level for other binaries (tried first; stored instead when it saves less than 3 %). .ogg is always stored.
+  binary-level: 6
+  store-incompressible: true
+  # Packs with more files than large-pack-files use text-level-large instead (level 9 on 100k+ small files costs ~20 s for ~3 % of the json).
+  large-pack-files: 30000
+  text-level-large: 6
+
+# Worker threads of the passes and the JSON checks (0 = cores minus one, at most 16). The server thread is never used.
+threads: 0

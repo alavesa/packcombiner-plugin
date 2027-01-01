@@ -80,6 +80,7 @@ public final class PackCombinerCommand {
         root.then(Commands.literal("apply").requires(s -> s.getSender().hasPermission("packcombiner.apply")).executes(this::apply));
         root.then(Commands.literal("doctor").requires(admin()).executes(this::doctor));
         root.then(Commands.literal("verify").requires(admin()).executes(this::verify));
+        root.then(Commands.literal("bloat").requires(admin()).executes(this::bloat));
         // self-test of the push filter: pushes a throwaway pack id to the player; with the filter working it must be held back
         root.then(Commands.literal("selftest-push").requires(admin()).then(Commands.argument("player", com.mojang.brigadier.arguments.StringArgumentType.word()).executes(c -> {
             org.bukkit.entity.Player p = Bukkit.getPlayerExact(com.mojang.brigadier.arguments.StringArgumentType.getString(c, "player"));
@@ -150,6 +151,27 @@ public final class PackCombinerCommand {
             String l = lines.get(i);
             raw(s, l, l.contains("[SHADER CONFLICT]") || l.contains("[FONT GLYPH COLLISION]") || l.contains("[DANGLING") ? NamedTextColor.RED : l.startsWith("merged") ? NamedTextColor.GREEN : NamedTextColor.GRAY);
         }
+        return 1;
+    }
+
+    /** /packcombiner bloat: where the bytes are and what each optimisation pass saved (the full tables: reports/latest_size_report.txt). */
+    private int bloat(CommandContext<CommandSourceStack> c) {
+        CommandSender s = c.getSource().getSender();
+        var r = plugin.lastSize();
+        if (r == null) { raw(s, "No successful build yet" + (plugin.building() ? " (building: " + plugin.progressLine() + ")" : "") + ".", NamedTextColor.YELLOW); return 1; }
+        raw(s, "Size of the combined pack (full tables: plugins/PackCombiner/reports/latest_size_report.txt)", NamedTextColor.GOLD);
+        for (String l : r.summaryLines()) raw(s, "  " + l, NamedTextColor.GRAY);
+        raw(s, "Per source (final MB, raw MB):", NamedTextColor.GOLD);
+        r.finalPerSource.entrySet().stream().sorted((a, b) -> Long.compare(b.getValue(), a.getValue())).limit(12)
+            .forEach(e -> raw(s, "  " + e.getKey() + "  " + mb(e.getValue()) + "  (raw " + mb(r.rawPerSource.getOrDefault(e.getKey(), 0L)) + ")", NamedTextColor.GRAY));
+        raw(s, "Per file type (after, in the zip):", NamedTextColor.GOLD);
+        r.perType.entrySet().stream().sorted((a, b) -> Long.compare(b.getValue()[2], a.getValue()[2])).limit(6)
+            .forEach(e -> raw(s, "  " + e.getKey() + "  " + e.getValue()[0] + " files  " + mb(e.getValue()[2]) + " MB  zip " + mb(e.getValue()[3]) + " MB", NamedTextColor.GRAY));
+        raw(s, "Largest files:", NamedTextColor.GOLD);
+        for (var f : r.top.subList(0, Math.min(15, r.top.size()))) raw(s, "  " + mb(f.bytes()) + " MB  " + f.path() + "  [" + f.source() + "]", NamedTextColor.GRAY);
+        if (!r.largeTextures.isEmpty()) raw(s, r.largeTextures.size() + " texture(s) above the size guard, largest " + r.largeTextures.get(0).width() + "x" + r.largeTextures.get(0).height() + " " + r.largeTextures.get(0).path(), NamedTextColor.YELLOW);
+        raw(s, "Audio: " + r.audioFiles + " files, " + mb(r.audioBytes) + " MB, " + r.audioStereo + " stereo, " + r.audioDuplicateFiles + " duplicates", NamedTextColor.GRAY);
+        if (!r.archivesSkipped.isEmpty()) raw(s, r.archivesSkipped.size() + " archive/backup file(s) inside source packs were left out, e.g. " + r.archivesSkipped.get(0), NamedTextColor.YELLOW);
         return 1;
     }
 

@@ -25,10 +25,10 @@ import java.util.Set;
  * replaced. Only sources.yml is ever rewritten by the plugin (by the add/remove/enable/disable/priority commands).
  */
 public final class PcConfig {
-    public static final String[] FILES = {"config.yml", "http.yml", "sources.yml", "merge-rules.yml", "delivery.yml", "messages.yml"};
+    public static final String[] FILES = {"config.yml", "http.yml", "sources.yml", "merge-rules.yml", "optimize.yml", "delivery.yml", "messages.yml"};
 
     private final JavaPlugin plugin;
-    public YamlConfiguration main, http, sources, rules, delivery, messages;
+    public YamlConfiguration main, http, sources, rules, optimize, delivery, messages;
     private YamlConfiguration messageDefaults;
     private static final MiniMessage MM = MiniMessage.miniMessage();
 
@@ -55,6 +55,7 @@ public final class PcConfig {
         http = read("http.yml");
         sources = read("sources.yml");
         rules = read("merge-rules.yml");
+        optimize = read("optimize.yml");
         delivery = read("delivery.yml");
         messages = read("messages.yml");
         try (var in = plugin.getResource("messages.yml")) { messageDefaults = in == null ? new YamlConfiguration() : YamlConfiguration.loadConfiguration(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8)); }
@@ -125,7 +126,36 @@ public final class PcConfig {
         Set<String> stored = new java.util.HashSet<>();
         for (String e : rules.getStringList("stored-extensions")) stored.add(e.toLowerCase(Locale.ROOT).replace(".", ""));
         if (!rules.contains("stored-extensions")) stored = d.storedExtensions();
-        return new MergeRules(description(), formatMajor(), formatMinor(), Math.max(0, main.getInt("pack.legacy-pack-format", 97)), sp, pins, so, ij, rules.getStringList("exclude-globs"), max, stored);
+        MergeRules.UnmergeableShader us = parse(MergeRules.UnmergeableShader.class, rules.getString("on-unmergeable-shader", "PRIORITY"), MergeRules.UnmergeableShader.PRIORITY);
+        MergeRules.ShaderCheckPolicy sc = parse(MergeRules.ShaderCheckPolicy.class, rules.getString("shader-check", "WARN"), MergeRules.ShaderCheckPolicy.WARN);
+        Map<String, String> owners = new LinkedHashMap<>();
+        var osec = rules.getConfigurationSection("namespace-owners");
+        if (osec != null) for (String k : osec.getKeys(false)) owners.put(k, String.valueOf(osec.get(k)));
+        return new MergeRules(description(), formatMajor(), formatMinor(), Math.max(0, main.getInt("pack.legacy-pack-format", 97)), sp, pins, so, ij, rules.getStringList("exclude-globs"), max, stored,
+            rules.getBoolean("namespace-ownership", true), owners, us, sc);
+    }
+
+    /** optimize.yml as plain values (every key has a default). */
+    public fi.alavesa.packcombiner.optimize.OptimizeConfig optimizeConfig() {
+        var d = fi.alavesa.packcombiner.optimize.OptimizeConfig.defaults();
+        int threads = optimize.getInt("threads", 0);
+        if (threads <= 0) threads = d.threads();
+        List<String> prot = optimize.contains("protected") ? optimize.getStringList("protected") : d.protectedGlobs();
+        return new fi.alavesa.packcombiner.optimize.OptimizeConfig(optimize.getBoolean("enabled", true), optimize.getBoolean("minify-json", true), optimize.getBoolean("png.enabled", true),
+            optimize.getBoolean("png.skip-animated", true), optimize.getBoolean("dedupe", true),
+            fi.alavesa.packcombiner.optimize.OptimizeConfig.parseTreeShake(optimize.getString("tree-shake", "REPORT"), fi.alavesa.packcombiner.optimize.OptimizeConfig.TreeShake.REPORT),
+            optimize.getBoolean("audit", true), Math.max(16, optimize.getInt("png.max-texture-size", 512)), optimize.getBoolean("png.downscale", false), prot,
+            Math.max(1, optimize.getLong("ogg-warn-kb", 500)) * 1024L, Math.min(9, Math.max(1, optimize.getInt("zip.text-level", 9))), Math.min(9, Math.max(1, optimize.getInt("zip.binary-level", 6))),
+            optimize.getBoolean("zip.store-incompressible", true), Math.min(16, threads), Math.min(9, Math.max(1, optimize.getInt("zip.text-level-large", 6))), Math.max(1000, optimize.getInt("zip.large-pack-files", 30000)),
+            Math.max(4096, optimize.getInt("png.max-pixels", 2097152)), Math.max(0, optimize.getInt("png.time-budget-seconds", 60)), optimize.getBoolean("png.cache", true) ? dir("build").toPath().resolve("opt-cache") : null);
+    }
+
+    /** sources.yml exclude-files: source id -> globs of files of that source left out of the build. */
+    public Map<String, List<String>> excludeFiles() {
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        var sec = sources.getConfigurationSection("exclude-files");
+        if (sec != null) for (String k : sec.getKeys(false)) out.put(k.toLowerCase(Locale.ROOT), sec.getStringList(k));
+        return out;
     }
 
     private static <E extends Enum<E>> E parse(Class<E> type, String s, E def) {

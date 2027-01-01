@@ -40,7 +40,13 @@ public final class PackVerifier {
     private static final Pattern INCLUDE = Pattern.compile("(?m)^\\s*#include\\s*<([a-z0-9_.-]+):([^>]+)>");
 
     /** @param expectedSha1 the hash that is advertised to clients, or null to only compute it */
-    public static Report verify(Path zip, String expectedSha1) {
+    public static Report verify(Path zip, String expectedSha1) { return verify(zip, expectedSha1, true); }
+
+    /**
+     * @param deep also audit custom-namespace references (fonts, models, sounds, post effects). The build already did that on the merged files, so the
+     *             build-time check of the finished file passes false and only proves the bytes on disk; /packcombiner verify passes true.
+     */
+    public static Report verify(Path zip, String expectedSha1, boolean deep) {
         List<String> pass = new ArrayList<>(), warn = new ArrayList<>(), fail = new ArrayList<>();
         String sha1 = "";
         long size = 0;
@@ -53,19 +59,24 @@ public final class PackVerifier {
             else pass.add("SHA-1 of the file on disk" + (expectedSha1 != null ? " matches the advertised hash" : "") + ": " + sha1);
         } catch (IOException e) { fail.add("cannot read the file: " + e.getMessage()); return new Report(pass, warn, fail, sha1, size, 0); }
 
-        Map<String, byte[]> files = new TreeMap<>();
+        Map<String, byte[]> files = new java.util.concurrent.ConcurrentHashMap<>();
         Set<String> seen = new HashSet<>();
+        java.util.concurrent.ConcurrentLinkedQueue<String> readFailures = new java.util.concurrent.ConcurrentLinkedQueue<>();
         try (ZipFile z = new ZipFile(zip.toFile())) {
-            for (ZipEntry e : Collections.list(z.entries())) {
+            List<ZipEntry> all = new ArrayList<>(z.stream().toList());
+            for (ZipEntry e : all) {
                 entries++;
                 String n = e.getName();
                 if (!seen.add(n)) fail.add("duplicate entry " + n);
                 if (n.startsWith("/") || n.contains("\\") || n.contains("../") || n.contains("//")) fail.add("unsafe entry name '" + n + "'");
-                if (e.isDirectory()) continue;
-                if (e.getMethod() == ZipEntry.STORED && (e.getSize() != e.getCompressedSize() || e.getCrc() < 0)) fail.add("STORED entry " + n + " has inconsistent size/CRC");
-                try (InputStream in = z.getInputStream(e)) { files.put(n, in.readAllBytes()); }   // throws on a CRC mismatch
-                catch (IOException ex) { fail.add("entry " + n + " is unreadable: " + ex.getMessage()); }
+                if (!e.isDirectory() && e.getMethod() == ZipEntry.STORED && (e.getSize() != e.getCompressedSize() || e.getCrc() < 0)) fail.add("STORED entry " + n + " has inconsistent size/CRC");
             }
+            // every entry is inflated and CRC-checked; different entries are read concurrently
+            all.parallelStream().filter(e -> !e.isDirectory()).forEach(e -> {
+                try (InputStream in = z.getInputStream(e)) { files.put(e.getName(), in.readAllBytes()); }   // throws on a CRC mismatch
+                catch (IOException ex) { readFailures.add("entry " + e.getName() + " is unreadable: " + ex.getMessage()); }
+            });
+            fail.addAll(readFailures);
         } catch (IOException e) { fail.add("not a readable zip: " + e.getMessage()); return new Report(pass, warn, fail, sha1, size, entries); }
         if (fail.isEmpty()) pass.add(entries + " entries read back with valid CRCs, no duplicate or unsafe names");
 
@@ -85,15 +96,19 @@ public final class PackVerifier {
             } catch (RuntimeException ex) { fail.add("pack.mcmeta does not parse: " + ex.getMessage()); }
         }
 
-        // every JSON
-        int json = 0;
-        for (Map.Entry<String, byte[]> e : files.entrySet()) {
-            if (!PackIntegrityValidator.isJsonFile(e.getKey())) continue;
-            json++;
+        // every JSON (in parallel)
+        java.util.concurrent.ConcurrentLinkedQueue<String> badJson = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        java.util.concurrent.atomic.AtomicInteger jsonCount = new java.util.concurrent.atomic.AtomicInteger();
+        files.entrySet().parallelStream().forEach(e -> {
+            if (!PackIntegrityValidator.isJsonFile(e.getKey())) return;
+            jsonCount.incrementAndGet();
             PackIntegrityValidator.JsonProblem p = PackIntegrityValidator.checkJson(e.getKey(), e.getValue());
-            if (p != null) fail.add("invalid JSON: " + p.describe());
-        }
-        pass.add(json + " JSON files parse");
+            if (p != null) badJson.add("invalid JSON: " + p.describe());
+        });
+        List<String> badSorted = new ArrayList<>(badJson);
+        Collections.sort(badSorted);
+        fail.addAll(badSorted);
+        pass.add(jsonCount.get() + " JSON files parse");
 
         // shader includes of non-vanilla namespaces must exist, balanced marker blocks
         int shaders = 0;
@@ -115,8 +130,10 @@ public final class PackVerifier {
         pass.add(shaders + " shader files checked (includes resolve, markers balanced)");
 
         // custom-namespace references
-        List<String> dangling = PackIntegrityValidator.danglingOf(files);
-        if (dangling.isEmpty()) pass.add("no dangling font/model/post-effect references"); else for (String d : dangling.stream().limit(25).toList()) warn.add("dangling reference: " + d);
+        if (deep) {
+            List<String> dangling = PackIntegrityValidator.danglingOf(files);
+            if (dangling.isEmpty()) pass.add("no dangling font/model/sound/post-effect references"); else for (String d : dangling.stream().limit(25).toList()) warn.add("dangling reference: " + d);
+        }
         return new Report(pass, warn, fail, sha1, size, entries);
     }
 

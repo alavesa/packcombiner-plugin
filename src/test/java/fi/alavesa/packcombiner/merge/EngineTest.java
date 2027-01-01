@@ -133,7 +133,7 @@ class EngineTest {
     }
 
     @Test void soundsPolicies() throws Exception {
-        String path = "assets/a/sounds.json";
+        String path = "assets/zz/sounds.json";   // not a namespace named like a source: that one would be OWNED by the source
         var a = src("a", 2, Map.of(path, "{\"shot\":{\"sounds\":[\"a:one\"]},\"only_a\":{\"sounds\":[\"a:z\"]}}"));
         var b = src("b", 1, Map.of(path, "{\"shot\":{\"sounds\":[\"b:two\"]},\"only_b\":{\"sounds\":[\"b:z\"]}}"));
         var append = new PackMerger(rules(MergeRules.ShaderPolicy.BLOCK_MERGE, MergeRules.SoundsPolicy.APPEND_SOUNDS_ARRAY, MergeRules.InvalidJson.QUARANTINE_FILE, Map.of(), List.of(), 245L << 20)).merge(List.of(a, b));
@@ -157,12 +157,19 @@ class EngineTest {
 
     @Test void pngIsStoredJsonIsDeflatedAndStreamedShaMatchesTheFile(@TempDir Path dir) throws Exception {
         Path out = dir.resolve("p.zip");
-        var r = new PackMerger(97, "t").mergeToFile(List.of(src("a", 1, Map.of("assets/x/textures/a.png", "png-bytes".repeat(50), "assets/x/lang/en_us.json", "{\"k\":\"" + "v".repeat(500) + "\"}"))), out);
+        byte[] random = new byte[3000];
+        new java.util.Random(5).nextBytes(random);
+        Map<String, byte[]> raw = new java.util.HashMap<>();
+        raw.put("assets/x/textures/a.png", "png-bytes".repeat(50).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        raw.put("assets/x/textures/b.png", random);
+        raw.put("assets/x/lang/en_us.json", ("{\"k\":\"" + "v".repeat(500) + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var r = new PackMerger(97, "t").mergeToFile(List.of(new PackSource("a", 1, raw)), out);
         assertNull(r.zip(), "streamed, not held in memory");
         assertEquals(BuildStore.sha1(out), r.sha1());
         assertEquals(Files.size(out), r.sizeBytes());
         try (ZipFile z = new ZipFile(out.toFile())) {
-            assertEquals(ZipEntry.STORED, z.getEntry("assets/x/textures/a.png").getMethod());
+            assertEquals(ZipEntry.DEFLATED, z.getEntry("assets/x/textures/a.png").getMethod(), "a compressible binary is deflated");
+            assertEquals(ZipEntry.STORED, z.getEntry("assets/x/textures/b.png").getMethod(), "random bytes do not compress: stored with an exact CRC");
             assertEquals(ZipEntry.DEFLATED, z.getEntry("assets/x/lang/en_us.json").getMethod());
             assertEquals("png-bytes".repeat(50), new String(z.getInputStream(z.getEntry("assets/x/textures/a.png")).readAllBytes()));
         }

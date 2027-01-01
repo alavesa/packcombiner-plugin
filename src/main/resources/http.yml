@@ -12,6 +12,10 @@ bind-host: 0.0.0.0
 port: 25581
 threads: 4                       # bounded worker pool (1-64)
 socket-timeout-seconds: 30       # idle/slow clients are cut off
+# Downloads of a big pack take a while on a slow line. A response may run this long in total (63 MB at 100 KB/s = 10 min) ...
+max-download-seconds: 3600
+# ... but a client that averages less than this many bytes/second after 30 s is cut off, so it cannot hold a worker thread for the whole hour.
+min-bytes-per-second: 4096
 max-concurrent-per-ip: 3         # more simultaneous downloads from one address get HTTP 429
 max-requests-per-minute-per-ip: 60   # 0 = unlimited
 trust-proxy-headers: false       # true behind a reverse proxy: the client address is read from X-Forwarded-For

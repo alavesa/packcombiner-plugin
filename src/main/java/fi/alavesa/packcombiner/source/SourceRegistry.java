@@ -154,6 +154,8 @@ public final class SourceRegistry {
                 }
             }
         }
+        // never ingest our own output: build/ (merged_*.zip, last_known_good.zip, .tmp), reports/, or anything that is one of those by name
+        byId.values().removeIf(sp -> sp.file() != null && selfInclusion(sp.file()));
         List<Spec> out = new ArrayList<>(byId.values());
         out.sort(Comparator.comparingInt(Spec::priority).reversed().thenComparing(Spec::id));
         return out;
@@ -178,6 +180,17 @@ public final class SourceRegistry {
     }
 
     // ------------------------------------------------------------------ discovery helpers
+
+    /** Is this file PackCombiner's own output (or something that would put it inside the pack it is building)? */
+    public boolean selfInclusion(File f) {
+        String n = f.getName().toLowerCase(Locale.ROOT);
+        if (n.startsWith("merged_") || n.equals("last_known_good.zip") || n.endsWith(".tmp") || n.equals("active.json")) return true;
+        try {
+            java.nio.file.Path own = cfg.dir().toPath().toRealPath(), p = f.toPath().toRealPath();
+            for (String sub : new String[]{"build", "reports"}) if (p.startsWith(own.resolve(sub))) return true;
+            return p.equals(own);   // the whole PackCombiner folder is never a source
+        } catch (IOException | RuntimeException e) { return false; }
+    }
 
     private static List<File> zipsIn(File dir, int depth) {
         List<File> out = new ArrayList<>();

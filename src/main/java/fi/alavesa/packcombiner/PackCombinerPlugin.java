@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -58,6 +59,11 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
     private PackHttpServer dedicated;
     private volatile Built built;
     private volatile BuildInfo lastBuild;
+    private volatile fi.alavesa.packcombiner.optimize.SizeReport lastSize;
+    /** The parsed sources of the last build, by id: a source whose file did not change is not read again (soft: the JVM drops them under memory pressure). */
+    private record CachedSource(String signature, int format, java.lang.ref.SoftReference<PackSource> source) { }
+    private final Map<String, CachedSource> sourceCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile fi.alavesa.packcombiner.build.BuildProgress currentProgress;
     private volatile String httpProblem = "";
     private final AtomicBoolean building = new AtomicBoolean(), again = new AtomicBoolean();
     private volatile boolean pendingPush;
@@ -119,6 +125,8 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
     public PackHttpServer dedicated() { return dedicated; }
     public Built built() { return built; }
     public BuildInfo lastBuild() { return lastBuild; }
+    public fi.alavesa.packcombiner.optimize.SizeReport lastSize() { return lastSize; }
+    public String progressLine() { var p = currentProgress; return p == null ? "" : p.describe(); }
     public String httpProblem() { return httpProblem; }
     public boolean building() { return building.get(); }
     public boolean sameportInstalled() { return samePort != null; }
@@ -192,30 +200,72 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
         if (!building.compareAndSet(false, true)) { again.set(true); pendingPush |= push; return; }
         long t0 = System.currentTimeMillis();
         String signatureAtStart = sources.signature();
+        fi.alavesa.packcombiner.build.BuildProgress bp = new fi.alavesa.packcombiner.build.BuildProgress();
+        currentProgress = bp;
+        org.bukkit.scheduler.BukkitTask heartbeat = getServer().getScheduler().runTaskTimerAsynchronously(this, () -> getLogger().info(bp.describe()), 200L, 200L);
         try {
             MergeRules rules = cfg.mergeRules();
             List<String> warnings = new ArrayList<>();
             List<PackSource> read = new ArrayList<>();
-            for (SourceRegistry.Spec s : sources.all()) {
-                if (!s.enabled()) continue;
+            List<SourceRegistry.Spec> enabled = new ArrayList<>();
+            for (SourceRegistry.Spec s : sources.all()) if (s.enabled()) enabled.add(s);
+            bp.stage("reading sources", enabled.size());
+            Map<String, List<String>> excludeFiles = cfg.excludeFiles();
+            for (SourceRegistry.Spec s : enabled) {
                 if (!s.exists()) {
                     if (s.required()) throw new IOException("required source " + s.id() + " is missing: " + s.file());
                     if (s.file() != null) warnings.add(s.id() + ": " + s.file() + " does not exist, skipped");
+                    bp.tick();
                     continue;
                 }
-                try { read.add(PackSource.read(s.id(), s.priority(), s.file(), rules.formatMajor(), rules.formatMinor(), warnings::add)); }
-                catch (IOException | RuntimeException e) {
+                try {
+                    String sig = PackSource.signature(s.file());
+                    CachedSource cached = sourceCache.get(s.id());
+                    PackSource hit = cached != null && cached.signature().equals(sig) && cached.format() == rules.formatMajor() * 1000 + rules.formatMinor() ? cached.source().get() : null;
+                    PackSource ps;
+                    if (hit != null) {
+                        ps = new PackSource(hit.id(), s.priority(), hit.files(), hit.rawBytes(), hit.skipped());   // same files, the priority may have changed
+                        if (cfg.debug()) getLogger().info(s.id() + ": unchanged since the last build, not read again");
+                    } else {
+                        ps = PackSource.read(s.id(), s.priority(), s.file(), rules.formatMajor(), rules.formatMinor(), warnings::add);
+                        sourceCache.put(s.id(), new CachedSource(sig, rules.formatMajor() * 1000 + rules.formatMinor(), new java.lang.ref.SoftReference<>(ps)));
+                    }
+                    List<String> globs = excludeFiles.get(s.id());
+                    if (globs != null && !globs.isEmpty()) {
+                        var drop = MergeRules.globs(globs);
+                        Map<String, byte[]> kept = new java.util.HashMap<>(ps.files());
+                        int before = kept.size();
+                        kept.keySet().removeIf(drop);
+                        if (kept.size() != before) warnings.add(s.id() + ": " + String.format(java.util.Locale.ROOT, "%,d", before - kept.size()) + " file(s) left out by sources.yml exclude-files");
+                        ps = new PackSource(ps.id(), ps.priority(), kept, ps.rawBytes(), ps.skipped());
+                    }
+                    read.add(ps);
+                } catch (IOException | RuntimeException e) {
                     if (s.required()) throw new IOException("required source " + s.id() + " could not be read: " + e.getMessage(), e);
                     warnings.add(s.id() + ": not merged - " + e.getMessage());
                 }
+                bp.tick();
+            }
+            // two sources that ship byte-identical content (a backup copy of a plugin's pack) would only double the work and the report
+            Map<String, PackSource> byShape = new java.util.HashMap<>();
+            for (PackSource ps : new ArrayList<>(read)) {
+                String shape = ps.files().size() + ":" + ps.raw();
+                PackSource other = byShape.get(shape);
+                if (other != null && other.contentHash().equals(ps.contentHash())) {
+                    PackSource drop = other.priority() >= ps.priority() ? ps : other;
+                    read.remove(drop);
+                    warnings.add("[BLOAT] source " + drop.id() + " is byte-identical to " + (drop == ps ? other.id() : ps.id()) + " and was ignored");
+                    if (drop == other) byShape.put(shape, ps);
+                } else byShape.put(shape, ps);
             }
             Path tmp = store.tmpFile();
             PackMerger.Result r;
-            try { r = new PackMerger(rules).mergeToFile(read, tmp); }
+            try { r = new PackMerger(rules).optimize(cfg.optimizeConfig()).progress(bp).mergeToFile(read, tmp); }
             catch (RuntimeException | IOException e) { Files.deleteIfExists(tmp); throw e; }
             // read the finished file back from disk like a client would (CRCs, names, pack.mcmeta, every JSON, shader includes)
             // before it is allowed to replace anything; the SHA-1 is computed over the bytes on disk and must equal the streamed one
-            fi.alavesa.packcombiner.merge.PackVerifier.Report vr = fi.alavesa.packcombiner.merge.PackVerifier.verify(tmp, r.sha1());
+            bp.stage("verifying the file", 0);
+            fi.alavesa.packcombiner.merge.PackVerifier.Report vr = fi.alavesa.packcombiner.merge.PackVerifier.verify(tmp, r.sha1(), false);
             if (!vr.ok()) { Files.deleteIfExists(tmp); throw new IOException("the built pack failed verification: " + String.join("; ", vr.failures().stream().limit(5).toList())); }
             for (String w : vr.warnings()) if (!warnings.contains(w)) warnings.add(w);
             warnings.addAll(r.warnings());
@@ -225,11 +275,17 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
             if (dedicated != null) dedicated.activate(new PackHttpServer.ActivePack(a.sha1(), a.file(), a.sizeBytes(), a.builtAtMillis()));
             long ms = System.currentTimeMillis() - t0;
             lastBuild = new BuildInfo(true, System.currentTimeMillis(), ms, "", warnings.size(), r.conflicts(), r.merged(), r.entries(), warnings);
+            bp.done();
+            r.size().stageMillis.clear();
+            r.size().stageMillis.putAll(bp.timings());
+            lastSize = r.size();
+            PackSource.forgetSignatures();
             writeReports(r, warnings, ms, a);
             settledSignature = signatureAtStart;
             candidateSignature = "";
             getLogger().info("Combined pack: " + r.sourceIds().size() + " pack(s) " + r.sourceIds() + " -> " + r.files() + " files, " + a.sizeBytes() / 1024 + " KB, "
                 + r.merged() + " merged, " + r.conflicts() + " clash(es) by priority, " + warnings.size() + " warning(s), " + ms + " ms, sha1 " + r.sha1());
+            for (String line : r.size().summaryLines()) getLogger().info("Size: " + line);
             if (!warnings.isEmpty()) getLogger().info("Warnings: plugins/PackCombiner/reports/latest_merge_report.txt (/packcombiner conflicts).");
             boolean changed = old == null || !old.sha1().equals(a.sha1());
             if (changed && push) getServer().getScheduler().runTask(this, () -> { int n = delivery.sendAll(true); if (cfg.debug()) getLogger().info("pushed the new pack to " + n + " player(s)"); });
@@ -240,25 +296,46 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
             getLogger().severe("Building the combined pack failed: " + t.getMessage() + (built != null ? " - still serving the last good pack " + built.sha1().substring(0, 8) + "." : " - no pack to serve yet; other plugins' packs are NOT held back."));
             if (cfg.debug()) t.printStackTrace();
         } finally {
+            heartbeat.cancel();
+            currentProgress = null;
             firstBuildDone = true;
             building.set(false);
             if (again.getAndSet(false)) { boolean p = pendingPush; pendingPush = false; getServer().getScheduler().runTaskAsynchronously(this, () -> build(p)); }
         }
     }
 
+    private static final int MAX_WARNING_LINES = 200;
+
     private void writeReports(PackMerger.Result r, List<String> warnings, long millis, BuildStore.Active a) {
         try {
             java.io.File dir = cfg.dir("reports");
             List<String> lines = new ArrayList<>();
-            lines.add("PackCombiner " + getPluginMeta().getVersion() + " - combined pack " + r.sha1() + ", " + r.files() + " files, " + a.sizeBytes() + " bytes, built in " + millis + " ms");
+            lines.add("PackCombiner " + getPluginMeta().getVersion() + " - combined pack " + r.sha1() + ", " + String.format(java.util.Locale.ROOT, "%,d", r.files()) + " files, " + a.sizeBytes() + " bytes, built in " + millis + " ms");
             lines.add("Sources (highest priority first): " + String.join(", ", r.sourceIds()));
             lines.add("");
-            lines.add("== Merged files, clashes, collisions ==");
-            lines.addAll(r.report());
+            // shader files that two packs both ship and that cannot be merged: the loudest thing in the report, because a wrong copy can stop a HUD
+            // or (a shader that no longer compiles) make the client drop every server pack
+            List<PackMerger.Entry> shaderConflicts = r.entries().stream().filter(e -> e.type().equals("SHADER_CONFLICT") || e.type().equals("SHADER_PIN") || e.type().equals("SHADER_CHECK")).toList();
+            lines.add("== Unmergeable shader conflicts (" + shaderConflicts.size() + ") ==");
+            if (shaderConflicts.isEmpty()) lines.add("none");
+            for (PackMerger.Entry e : shaderConflicts) lines.add(e.detail());
             lines.add("");
-            lines.add("== Warnings ==");
-            lines.addAll(warnings);
+            lines.add("== Namespace ownership (copies ignored) ==");
+            boolean any = false;
+            for (PackMerger.Entry e : r.entries()) if (e.type().equals("OWNERSHIP")) { lines.add(e.detail()); any = true; }
+            if (!any) lines.add("none");
+            lines.add("");
+            lines.add("== Merged files, clashes, collisions (grouped by folder) ==");
+            for (PackMerger.Entry e : r.entries()) if (!e.type().equals("OWNERSHIP") && !e.type().equals("SHADER_CONFLICT") && !e.type().equals("SHADER_PIN") && !e.type().equals("SHADER_CHECK")) lines.add(e.line());
+            lines.add("");
+            lines.add("== Warnings (" + warnings.size() + ") ==");
+            for (int i = 0; i < Math.min(MAX_WARNING_LINES, warnings.size()); i++) lines.add(warnings.get(i));
+            if (warnings.size() > MAX_WARNING_LINES) lines.add("... and " + (warnings.size() - MAX_WARNING_LINES) + " more (latest_merge_report.json has all of them)");
+            lines.add("");
+            lines.addAll(java.util.List.of(r.size().toText().split("\n")));
             Files.write(new java.io.File(dir, "latest_merge_report.txt").toPath(), lines, StandardCharsets.UTF_8);
+            Files.write(new java.io.File(dir, "latest_size_report.txt").toPath(), java.util.List.of(r.size().toText().split("\n")), StandardCharsets.UTF_8);
+            Files.writeString(new java.io.File(dir, "latest_size_report.json").toPath(), r.size().toJsonString(), StandardCharsets.UTF_8);
             JsonObject o = new JsonObject();
             o.addProperty("sha1", r.sha1());
             o.addProperty("sizeBytes", a.sizeBytes());
@@ -306,7 +383,8 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
             case "dedicated" -> {
                 int threads = Math.max(1, Math.min(64, cfg.http.getInt("threads", 4)));
                 PackHttpServer.Settings s = new PackHttpServer.Settings(cfg.http.getString("bind-host", "0.0.0.0"), cfg.httpPort(), threads, Math.max(5, cfg.http.getInt("socket-timeout-seconds", 30)),
-                    Math.max(1, cfg.http.getInt("max-concurrent-per-ip", 3)), cfg.http.getInt("max-requests-per-minute-per-ip", 60), cfg.http.getBoolean("trust-proxy-headers", false));
+                    Math.max(1, cfg.http.getInt("max-concurrent-per-ip", 3)), cfg.http.getInt("max-requests-per-minute-per-ip", 60), cfg.http.getBoolean("trust-proxy-headers", false),
+                    Math.max(60, cfg.http.getInt("max-download-seconds", 3600)), Math.max(0, cfg.http.getInt("min-bytes-per-second", 4096)));
                 PackHttpServer srv = new PackHttpServer(s);
                 try {
                     srv.start();
