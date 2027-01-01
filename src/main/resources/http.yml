@@ -16,8 +16,10 @@ socket-timeout-seconds: 30       # idle/slow clients are cut off
 max-download-seconds: 3600
 # ... but a client that averages less than this many bytes/second after 30 s is cut off, so it cannot hold a worker thread for the whole hour.
 min-bytes-per-second: 4096
-max-concurrent-per-ip: 3         # more simultaneous downloads from one address get HTTP 429
-max-requests-per-minute-per-ip: 60   # 0 = unlimited
+# Many players can share one address (a NAT, a school, a LAN party) and all download the pack at once when the server restarts:
+# keep these generous. A refused download is a failed pack for that player.
+max-concurrent-per-ip: 16        # more simultaneous downloads from one address get HTTP 429 (Retry-After: 2)
+max-requests-per-minute-per-ip: 300  # 0 = unlimited
 trust-proxy-headers: false       # true behind a reverse proxy: the client address is read from X-Forwarded-For
 
 # What players are told to download -------------------------------------------

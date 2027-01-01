@@ -383,7 +383,7 @@ public final class PackCombinerPlugin extends JavaPlugin implements PackCombiner
             case "dedicated" -> {
                 int threads = Math.max(1, Math.min(64, cfg.http.getInt("threads", 4)));
                 PackHttpServer.Settings s = new PackHttpServer.Settings(cfg.http.getString("bind-host", "0.0.0.0"), cfg.httpPort(), threads, Math.max(5, cfg.http.getInt("socket-timeout-seconds", 30)),
-                    Math.max(1, cfg.http.getInt("max-concurrent-per-ip", 3)), cfg.http.getInt("max-requests-per-minute-per-ip", 60), cfg.http.getBoolean("trust-proxy-headers", false),
+                    Math.max(1, cfg.http.getInt("max-concurrent-per-ip", 16)), cfg.http.getInt("max-requests-per-minute-per-ip", 300), cfg.http.getBoolean("trust-proxy-headers", false),
                     Math.max(60, cfg.http.getInt("max-download-seconds", 3600)), Math.max(0, cfg.http.getInt("min-bytes-per-second", 4096)));
                 PackHttpServer srv = new PackHttpServer(s);
                 try {

@@ -107,7 +107,7 @@ public final class PackHttpServer {
         String ip = ip(ex);
         AtomicInteger n = inFlight.computeIfAbsent(ip, k -> new AtomicInteger());
         try {
-            if (n.incrementAndGet() > cfg.maxConcurrentPerIp() || !allowed(ip)) { rejected.incrementAndGet(); reply(ex, 429, "too many requests"); return; }
+            if (n.incrementAndGet() > cfg.maxConcurrentPerIp() || !allowed(ip)) { rejected.incrementAndGet(); ex.getResponseHeaders().set("Retry-After", "2"); reply(ex, 429, "too many requests"); return; }
             String path = ex.getRequestURI().getPath();
             String method = ex.getRequestMethod();
             if (path.equals("/health")) {
